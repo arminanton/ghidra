@@ -1053,6 +1053,10 @@ public class HeadlessAnalyzer {
 		}
 
 		int txId = program.startTransaction("Analysis");
+		var checkpoints = new HeadlessAnalysisCheckpoint(program, mgr, txId);
+		if (checkpoints.enabled()) {
+			mgr.setCheckpointBoundary(checkpoints::saveIfDue);
+		}
 		try {
 			if (options.analyze) {
 				Msg.info(this, "ANALYZING all memory and code: " + fileAbsolutePath);
@@ -1071,7 +1075,19 @@ public class HeadlessAnalyzer {
 
 				// Note: Want to analyze regardless of whether we have already analyzed or not
 				// (user could have changed options).
-				mgr.reAnalyzeAll(null);
+				String resume = System.getenv("GHIDRA_CHECKPOINT_RESTORE");
+				if (checkpoints.enabled() && resume != null) {
+					try {
+						mgr.restorePendingQueue(java.nio.file.Path.of(resume));
+						Msg.info(this, "Restored pending analysis queue from " + resume);
+					}
+					catch (IOException e) {
+						throw new UncheckedIOException("Cannot restore pending analysis", e);
+					}
+				}
+				else {
+					mgr.reAnalyzeAll(null);
+				}
 				long analysisStart = System.nanoTime();
 				var timingFile = previousTiming(program);
 
@@ -1112,7 +1128,8 @@ public class HeadlessAnalyzer {
 			}
 		}
 		finally {
-			program.endTransaction(txId, true);
+			mgr.setCheckpointBoundary(null);
+			program.endTransaction(checkpoints.transactionId(), true);
 		}
 
 		if (!options.postScripts.isEmpty()) {

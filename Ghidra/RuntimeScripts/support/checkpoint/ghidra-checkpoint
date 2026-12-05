@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Resume headless import, auto-analysis, and per-function decompilation."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class StageFailure(RuntimeError):
+    def __init__(self, stage, log, saved, replayable=False):
+        super().__init__(f"{stage} incomplete; see {log}")
+        self.log = log
+        self.saved = saved
+        self.replayable = replayable
+
+
+def status(root):
+    counts = {"imported": (root / "imported").is_dir(), "analyzed": (root / "analyzed").is_dir(),
+              "complete": (root / "decompilation.complete").is_file(),
+              "incomplete_analysis_snapshots": [p.name for p in sorted(root.glob("incomplete-analysis-*")) if p.is_dir()]}
+    with (root / "run.lock").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            counts["running"] = False
+        except BlockingIOError:
+            counts["running"] = True
+    counts["recovery_candidates"] = {
+        p.name: {"analysis_finished": (p / "analysis-finished").is_file(),
+                 "export_finished": (p / "decompilation/decompilation.complete").is_file()}
+        for p in sorted(root.iterdir()) if p.name.startswith(("range-repair-", "queue-recovery-"))}
+    generations = sorted(root.glob("*-snapshots/checkpoint-*"), key=lambda p: p.name)
+    if generations:
+        counts["latest_queue_checkpoint"] = str(generations[-1])
+    journals = sorted(root.glob("analysis-*-work"))
+    if journals:
+        latest = journals[-1]
+        outcomes = {}
+        for record in latest.glob("*.gz"):
+            outcome = record.name.rsplit(".", 2)[-2]
+            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        counts["scheduler_attempt"] = latest.name
+        counts["scheduler_callbacks"] = outcomes
+    total_file = root / "function-total"
+    if total_file.exists():
+        total = int(total_file.read_text())
+        done = sum(1 for _ in (root / "functions").glob("*.c"))
+        counts.update(total=total, done=done, pending=total - done,
+                      percent=100.0 * done / total if total else 100.0,
+                      error_records=sum(1 for _ in (root / "errors").glob("*.txt")))
+    try:
+        counts["last_active_function"] = (root / "active-function").read_text().splitlines()
+    except FileNotFoundError:
+        pass
+    print(json.dumps(counts, indent=2))
+
+
+def run():
+    if len(sys.argv) == 3 and sys.argv[1] == "--status":
+        root = Path(sys.argv[2])
+        if not (root / "identity.json").exists():
+            raise ValueError("unknown checkpoint workspace")
+        status(root)
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ghidra-install", type=Path, metavar="DIRECTORY",
+                        help="Ghidra installation directory (overrides GHIDRA_INSTALL_DIR)")
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("workspace", type=Path)
+    parser.add_argument("--on-error", choices=["stop", "continue"], default="stop")
+    parser.add_argument("--function-timeout", type=int, default=0, metavar="SECONDS",
+                        help="record a decompiler failure after this many seconds (0 waits indefinitely)")
+    parser.add_argument("--repair-analysis", action="store_true",
+                        help="replay journaled failures in a copy of the latest incomplete project")
+    parser.add_argument("--checkpoint-seconds", type=int, default=300, metavar="N",
+                        help="minimum interval between eligible saved analysis boundaries")
+    parser.add_argument("--resume-queue", action="store_true",
+                        help="restore the latest packed database and its pending queue in a separate recovery project")
+    parser.add_argument("--resume-export", type=Path, metavar="CANDIDATE",
+                        help="retry unfinished functions on an existing recovered or repaired analysis")
+    args = parser.parse_args()
+    if args.checkpoint_seconds < 0 or (sum(map(bool, (args.resume_queue, args.repair_analysis, args.resume_export))) > 1):
+        parser.error("choose one recovery mode and a nonnegative checkpoint interval")
+    if not 0 <= args.function_timeout <= 2147483:
+        parser.error("function timeout must be between 0 and 2147483 seconds")
+    scripts = Path(__file__).resolve().parent
+    install = (args.ghidra_install or Path(
+        os.environ.get("GHIDRA_INSTALL_DIR", scripts.parents[1]))).resolve()
+    headless = install / "support/analyzeHeadless"
+    if not headless.is_file():
+        parser.error(f"missing headless launcher at {headless}")
+    base_jar = install / "Ghidra/Features/Base/lib/Base.jar"
+    if not base_jar.is_file():
+        parser.error(f"missing Base module at {base_jar}")
+    with zipfile.ZipFile(base_jar) as base:
+        if "ghidra/app/util/headless/HeadlessAnalysisCheckpoint.class" not in base.namelist():
+            parser.error("this installation lacks the Ghidra checkpoint engine")
+    env = dict(os.environ)
+    for key in ("GHIDRA_CHECKPOINT_JOURNAL", "GHIDRA_CHECKPOINT_SNAPSHOTS", "GHIDRA_CHECKPOINT_RESTORE"):
+        env.pop(key, None)
+    if java_home := env.get("JAVA_HOME"):
+        env["PATH"] = os.pathsep.join((str(Path(java_home) / "bin"), env.get("PATH", "")))
+    env["JAVA_TOOL_OPTIONS"] = (env.get("JAVA_TOOL_OPTIONS", "") + " -Dghidra.analysis.checkpoint=true -Dghidra.analysis.trace=true").strip()
+    stop_on_failure = "true" if args.on_error == "stop" else "false"
+    env["JAVA_TOOL_OPTIONS"] += f" -Dghidra.analysis.stopOnFailure={stop_on_failure}"
+    root = args.workspace.resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (root / "run.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # All stages use a private input copy. Published project directories are immutable.
+        identity = {"sha256": digest(args.binary), "schema": 1}
+        meta = root / "identity.json"
+        if meta.exists() and json.loads(meta.read_text()) != identity:
+            parser.error("workspace belongs to a different input or checkpoint format")
+        if not meta.exists():
+            if set(root.iterdir()) - {root / "run.lock", root / "identity.tmp"}:
+                parser.error("workspace must be empty on its first run")
+            pending = root / "identity.tmp"
+            pending.write_text(json.dumps(identity))
+            pending.replace(meta)
+
+        artifacts = [
+            install / "Ghidra/Framework/Generic/lib/Generic.jar",
+            install / "Ghidra/Features/Base/lib/Base.jar",
+            install / "Ghidra/Features/Decompiler/lib/Decompiler.jar",
+            scripts / "CheckpointDecompile.java",
+        ]
+        artifacts.extend(sorted((install / "Ghidra/Features/Decompiler/os").glob("*/decompile")))
+        artifacts.append(scripts / "ReplayAnalysisInputs.java")
+        build = {str(path): digest(path) for path in artifacts}
+
+        def launch(stage, argv, required, restore=None):
+            log = root / f"{stage}-{time.time_ns()}.log"
+            worker_env = dict(env, GHIDRA_CHECKPOINT_ATTEMPT=log.name)
+            if stage in ("analysis", "repair", "queue-resume"):
+                worker_env["GHIDRA_CHECKPOINT_JOURNAL"] = str(root / (log.stem + "-work"))
+            if stage in ("analysis", "queue-resume"):
+                worker_env["GHIDRA_CHECKPOINT_SNAPSHOTS"] = str(root / (log.stem + "-snapshots"))
+                worker_env["JAVA_TOOL_OPTIONS"] += f" -Dghidra.analysis.checkpointSeconds={args.checkpoint_seconds}"
+            if restore:
+                worker_env["GHIDRA_CHECKPOINT_RESTORE"] = str(restore)
+            seen = set()
+            errors = False
+            other_error = False
+            task_exceptions = 0
+            print(f"{stage} log {log}", flush=True)
+            with log.open("wb") as out, subprocess.Popen(
+                [str(headless), *map(str, argv)], stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, env=worker_env, pass_fds=(lock.fileno(),)
+            ) as child:
+                out.write((json.dumps({"stage": stage, "build": build, "on_error": args.on_error,
+                                       "function_timeout": args.function_timeout}) + "\n").encode())
+                for line in child.stdout:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                    out.write(line)
+                    out.flush()
+                    seen.update(token for token in required if token in line)
+                    if line.startswith(b"ERROR ") or b"CHECKPOINT_ANALYZER_FAILURE" in line:
+                        errors = True
+                        if b"CHECKPOINT_ANALYZER_FAILURE task=" not in line:
+                            other_error = True
+                        elif b" operation=" not in line:
+                            task_exceptions += 1
+                status = child.wait()
+            replayable = False
+            if stage in ("analysis", "queue-resume", "repair"):
+                journal = Path(worker_env["GHIDRA_CHECKPOINT_JOURNAL"])
+                interrupted = any(next(journal.glob(pattern), None) is not None
+                                  for pattern in ("*.tmp", "*.active.gz", "*.cancelled.gz"))
+                exceptions = sum(1 for _ in journal.glob("*.exception.gz"))
+                errors |= interrupted or exceptions > 0
+                replayable = (stage == "analysis" and args.on_error == "continue" and
+                              b"REPORT: Analysis succeeded" in seen and not interrupted and
+                              not other_error and exceptions > 0 and exceptions == task_exceptions)
+            if status or seen != set(required) or errors:
+                saved = status == 0 and b"REPORT: Save succeeded for processed file" in seen
+                raise StageFailure(stage, log, saved, replayable)
+
+        def export(project, output):
+            output.mkdir(exist_ok=True)
+            marker = output / "decompilation.complete"
+            if marker.is_file():
+                total_path = output / "function-total"
+                count = sum(1 for _ in (output / "functions").glob("*.c"))
+                if not total_path.exists() or int(total_path.read_text()) != count:
+                    marker.unlink()
+            if not marker.is_file():
+                receipt = output / "decompilation.pass"
+                active = output / "active-function"
+                history = output / "failure-history"
+                history.mkdir(exist_ok=True)
+                if active.is_file():
+                    # Preserve a last active record even if the launcher itself was killed.
+                    active.replace(history / f"interrupted-{time.time_ns()}.txt")
+                # Skip an interrupted unit only for the rest of this pass. A new invocation
+                # retries it using the repaired build. Completed files remain authoritative.
+                with tempfile.TemporaryDirectory(dir=output, prefix="pass-") as work:
+                    skipped = set()
+                    skipfile = Path(work) / "interrupted"
+                    while True:
+                        skipfile.write_text("".join(key + "\n" for key in sorted(skipped)))
+                        active.unlink(missing_ok=True)
+                        receipt.unlink(missing_ok=True)
+                        try:
+                            launch("decompile", [project, "analysis", "-process", "target.bin", "-readOnly",
+                                   "-noanalysis", "-scriptPath", scripts,
+                                   "-postScript", "CheckpointDecompile.java", output, args.on_error,
+                                   str(args.function_timeout), skipfile], [])
+                            if receipt.exists():
+                                receipt.replace(marker)
+                            break
+                        except RuntimeError as failure:
+                            if not active.is_file():
+                                raise
+                            detail = active.read_text()
+                            key = detail.splitlines()[0]
+                            if not re.fullmatch(r"[0-9a-f]+-[0-9a-f]+", key) or key in skipped:
+                                raise
+                            if (output / "functions" / (key + ".c")).exists():
+                                raise
+                            err = output / "errors" / (key + ".txt")
+                            temp = err.with_suffix(".pending")
+                            temp.write_text(detail + str(failure) + "\n")
+                            temp.replace(err)
+                            shutil.copyfile(err, history / f"{key}-{time.time_ns()}.txt")
+                            if args.on_error == "stop":
+                                raise
+                            skipped.add(key)
+                            print(f"Continuing after interruption at {key}", flush=True)
+            if not marker.is_file():
+                raise RuntimeError(f"incomplete decompilation; see {output / 'errors'}")
+            print(marker.read_text().strip())
+
+        imported, analyzed = root / "imported", root / "analyzed"
+        if args.resume_export:
+            candidate = args.resume_export.resolve()
+            if candidate.parent != root or not (candidate / "analysis-finished").is_file():
+                parser.error("specify a finished candidate inside this checkpoint workspace")
+            export(candidate / "project", candidate / "decompilation")
+            return
+        if args.resume_queue:
+            generations = sorted(root.glob("*-snapshots/checkpoint-*"), key=lambda p: p.name)
+            if not generations:
+                parser.error("no published analysis queue checkpoint exists for this workspace")
+            for checkpoint in reversed(generations):
+                try:
+                    checksums = (checkpoint / "sha256").read_text().splitlines()
+                    if checksums == [digest(checkpoint / "target.bin.gzf"), digest(checkpoint / "queue.gz")]:
+                        break
+                except OSError as error:
+                    print(error, file=sys.stderr)
+                print(f"Skipping unverifiable checkpoint {checkpoint}", file=sys.stderr)
+            else:
+                raise RuntimeError("none of the saved database/queue pairs passed integrity verification")
+            recovery = Path(tempfile.mkdtemp(dir=root, prefix="queue-recovery-"))
+            project = recovery / "project"
+            project.mkdir()
+            launch("restore-db", [project, "analysis", "-import", checkpoint / "target.bin.gzf", "-noanalysis"],
+                   [b"REPORT: Import succeeded", b"REPORT: Save succeeded for:"])
+            try:
+                launch("queue-resume", [project, "analysis", "-process", "target.bin"],
+                       [b"Restored pending analysis queue", b"REPORT: Analysis succeeded",
+                        b"REPORT: Save succeeded for processed file"], restore=checkpoint / "queue.gz")
+            except StageFailure as error:
+                if error.saved and args.on_error == "continue":
+                    export(project, recovery / "provisional-decompilation")
+                raise
+            (recovery / "analysis-finished").write_text(str(checkpoint) + "\n")
+            export(project, recovery / "decompilation")
+            print(f"Restored and drained the queue from {checkpoint}. Recovery project: {recovery}")
+            return
+        if args.repair_analysis:
+            partials = sorted(root.glob("incomplete-analysis-*"))
+            if not partials:
+                parser.error("no saved incomplete analysis to repair")
+            partial = partials[-1]
+            if not (partial / "range-replay-eligible").is_file():
+                parser.error("this pass has unaccounted work; use a queue checkpoint or retry from import")
+            journal = root / (partial.name[len("incomplete-"):] + "-work")
+            if not journal.is_dir() or any(journal.glob("*.active.gz")) or any(journal.glob("*.tmp")):
+                parser.error("the analysis journal has no closed replay boundary")
+            records = sorted(p for p in journal.iterdir()
+                             if p.name.endswith((".exception.gz", ".deferred.gz")))
+            if not records:
+                parser.error("the analysis journal contains no replayable callback inputs")
+            candidate = Path(tempfile.mkdtemp(dir=root, prefix="range-repair-"))
+            inputs = candidate / "inputs.txt"
+            inputs.write_text("".join(str(p) + "\n" for p in records))
+            project = candidate / "project"
+            shutil.copytree(partial, project)
+            launch("repair", [project, "analysis", "-process", "target.bin", "-noanalysis",
+                   "-scriptPath", scripts, "-postScript", "ReplayAnalysisInputs.java",
+                   inputs], [b"CHECKPOINT_RANGE_REPLAY_RETURNED", b"REPORT: Save succeeded for processed file"])
+            (candidate / "analysis-finished").write_text(str(partial) + "\n")
+            export(project, candidate / "decompilation")
+            print(f"Range replay completed for {len(records)} callback inputs. Candidate: {candidate}")
+            return
+        if not imported.exists():
+            with tempfile.TemporaryDirectory(dir=root, prefix="import-") as work:
+                tmp = Path(work)
+                target = tmp / "target.bin"
+                shutil.copyfile(args.binary, target)
+                if digest(target) != identity["sha256"]:
+                    raise RuntimeError("input changed during copy")
+                project = tmp / "project"
+                project.mkdir()
+                launch("import", [project, "analysis", "-import", target, "-noanalysis"],
+                       [b"REPORT: Import succeeded", b"REPORT: Save succeeded for:"])
+                project.rename(imported)
+        if not analyzed.exists():
+            with tempfile.TemporaryDirectory(dir=root, prefix="analysis-") as work:
+                project = Path(work) / "project"
+                shutil.copytree(imported, project)
+                try:
+                    launch("analysis", [project, "analysis", "-process", "target.bin"],
+                           [b"REPORT: Analysis succeeded", b"REPORT: Save succeeded for processed file"])
+                except StageFailure as error:
+                    if error.saved:
+                        partial = root / ("incomplete-" + error.log.stem)
+                        if error.replayable:
+                            (project / "range-replay-eligible").write_text(error.log.name + "\n")
+                        project.rename(partial)
+                        print(f"Incomplete saved project retained at {partial}", flush=True)
+                        if args.on_error == "continue":
+                            export(partial, root / ("provisional-" + error.log.stem))
+                    raise
+                project.rename(analyzed)
+        export(analyzed, root)
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as error:
+        sys.exit(str(error))

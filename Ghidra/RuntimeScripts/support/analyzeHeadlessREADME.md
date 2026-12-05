@@ -22,6 +22,10 @@ The Headless Analyzer is a command-line-based (non-GUI) version of Ghidra that a
 * Perform analysis on imported or existing binaries
 * Run non-GUI scripts in a project (scripts may be program-dependent or program-independent)
 
+For a standalone executable on Linux or macOS, the [checkpoint launcher](checkpoint/README.md)
+can preserve the imported program, eligible analysis checkpoints, and completed function
+decompilations in a persistent workspace.
+
 The Headless Analyzer can be useful when performing repetitive tasks on a project (i.e., importing 
 and analyzing a directory of files or running a script over all the binaries in a project).
 
