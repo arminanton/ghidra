@@ -155,7 +155,8 @@ public class AutoAnalysisManager {
 			}
 			pending = queue.snapshotInPriorityOrder();
 		}
-		return AnalysisQueueSnapshot.write(destination, program, pending, protectedLocations, callbacksReturnedTrue, callbacksReturnedFalse);
+		return AnalysisQueueSnapshot.write(destination, program, pending, checkpointSchedulers(),
+			protectedLocations, callbacksReturnedTrue, callbacksReturnedFalse);
 	}
 
 	public void restorePendingQueue(java.nio.file.Path source) throws java.io.IOException {
@@ -163,15 +164,23 @@ public class AutoAnalysisManager {
 		if (!queue.isEmpty()) {
 			throw new java.io.IOException("Cannot restore over scheduled analysis work");
 		}
-		var schedulers = new HashMap<String, AnalysisScheduler>();
-		for (var list : taskArray) {
-			list.iterator().forEachRemaining(s -> schedulers.put(s.checkpointKey, s));
-		}
+		var schedulers = checkpointSchedulers();
 		var restored = AnalysisQueueSnapshot.restore(source, program, schedulers);
 		protectedLocations = restored.protectedLocations();
 		callbacksReturnedTrue = restored.returnedTrue();
 		callbacksReturnedFalse = restored.returnedFalse();
 		queueWasRestored = true;
+		Msg.info(this, "Restored private state for %d analyzer(s). %d analyzer(s) supply no private-state recovery contract."
+				.formatted(restored.participatingAnalyzers(),
+					schedulers.size() - restored.participatingAnalyzers()));
+	}
+
+	private Map<String, AnalysisScheduler> checkpointSchedulers() {
+		var schedulers = new HashMap<String, AnalysisScheduler>();
+		for (var list : taskArray) {
+			list.iterator().forEachRemaining(s -> schedulers.put(s.checkpointKey, s));
+		}
+		return schedulers;
 	}
 
 	private volatile boolean ignoreChanges;
