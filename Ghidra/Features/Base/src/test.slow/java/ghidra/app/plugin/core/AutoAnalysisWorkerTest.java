@@ -19,6 +19,8 @@ import static org.junit.Assert.*;
 
 import java.awt.Window;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import org.junit.*;
 
@@ -34,6 +36,7 @@ import ghidra.framework.options.Options;
 import ghidra.framework.plugintool.PluginTool;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressFactory;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Program;
 import ghidra.test.*;
@@ -108,6 +111,53 @@ public class AutoAnalysisWorkerTest extends AbstractGhidraHeadedIntegrationTest 
 			delegate.cancel();
 			assertThrows(CancelledException.class, progress::checkCancelled);
 		}
+	}
+
+	@Test
+	public void testRestorePendingAnalysisQueue() throws Exception {
+		ToyProgramBuilder builder = newCheckpointProgram();
+		ToyProgramBuilder restoredBuilder = newCheckpointProgram();
+		Path snapshot = createTempFileForTest("queue").toPath();
+		Path restoredSnapshot = createTempFileForTest("restored-queue").toPath();
+		try {
+			var manager = AutoAnalysisManager.getAnalysisManager(builder.getProgram());
+			Address start = builder.addr("0x1000");
+			Address end = builder.addr("0x10ff");
+			manager.blockAdded(new AddressSet(start, end));
+			manager.setProtectedLocation(start);
+			assertTrue(manager.writePendingQueue(snapshot));
+
+			var restored = AutoAnalysisManager.getAnalysisManager(restoredBuilder.getProgram());
+			restored.restorePendingQueue(snapshot);
+			assertTrue(restored.getProtectedLocations().contains(start));
+			assertTrue(restored.writePendingQueue(restoredSnapshot));
+			assertEquals(-1L, Files.mismatch(snapshot, restoredSnapshot));
+		}
+		finally {
+			builder.dispose();
+			restoredBuilder.dispose();
+		}
+	}
+
+	@Test
+	public void testCheckpointDeferredForArbitraryQueuedCommand() throws Exception {
+		ToyProgramBuilder builder = newCheckpointProgram();
+		Path snapshot = createTempFileForTest("queue").toPath();
+		try {
+			var manager = AutoAnalysisManager.getAnalysisManager(builder.getProgram());
+			schedule(manager, new SetTestPropertyCommand("pending", 0), 0);
+			assertFalse(manager.writePendingQueue(snapshot));
+		}
+		finally {
+			builder.dispose();
+		}
+	}
+
+	private ToyProgramBuilder newCheckpointProgram() throws Exception {
+		ToyProgramBuilder builder = new ToyProgramBuilder("checkpoint", true);
+		builder.createMemory("program", "0x1000", 0x100);
+		builder.withTransaction(() -> builder.getProgram().setExecutableSHA256("0".repeat(64)));
+		return builder;
 	}
 
 	private AnalysisWorker worker = new AnalysisWorker() {

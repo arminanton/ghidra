@@ -18,6 +18,11 @@ support/analyzeHeadless||GHIDRA||||END|
 support/analyzeHeadlessREADME.md||GHIDRA||||END|
 support/bsim||GHIDRA||||END|
 support/bsim_ctl||GHIDRA||||END|
+support/checkpoint/CheckpointDecompile.java||GHIDRA||||END|
+support/checkpoint/README.md||GHIDRA||||END|
+support/checkpoint/ReplayAnalysisInputs.java||GHIDRA||||END|
+support/checkpoint/capabilities.json||GHIDRA||||END|
+support/checkpoint/ghidra-checkpoint||GHIDRA||||END|
 support/buildGhidraJar||GHIDRA||||END|
 support/buildGhidraJarREADME.txt||GHIDRA||||END|
 support/convertStorage||GHIDRA||||END|

@@ -29,6 +29,13 @@ public class PriorityQueue<T> {
 	private int size = 0;
 	private TreeMap<Integer, LinkedList<T>> tree = new TreeMap<Integer, LinkedList<T>>();
 	
+	/** Returns a copy in the order in which removeFirst() would dispatch the entries. */
+	public java.util.List<T> snapshotInPriorityOrder() {
+		var snapshot = new java.util.ArrayList<T>(size);
+		tree.values().forEach(snapshot::addAll);
+		return snapshot;
+	}
+
 	/**
 	 * Adds the given object to the queue at the appropriate insertion point based
 	 * on the given priority.
