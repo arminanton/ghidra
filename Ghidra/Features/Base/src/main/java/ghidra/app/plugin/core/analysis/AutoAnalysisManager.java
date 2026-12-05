@@ -35,6 +35,7 @@ import generic.concurrent.GThreadPool;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.services.*;
+import ghidra.app.util.importer.AnalysisProgressMonitor;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.cmd.BackgroundCommand;
 import ghidra.framework.model.*;
@@ -732,9 +733,10 @@ public class AutoAnalysisManager {
 
 		void run(Program p, TaskMonitor monitor) {
 			startTime = System.currentTimeMillis();
-			boolean traceQueue = Boolean.getBoolean("ghidra.analysis.trace") || checkpointBoundary != null;
+			boolean traceProgress = Boolean.getBoolean("ghidra.analysis.trace");
+			boolean traceQueue = traceProgress || checkpointBoundary != null;
 			try {
-				boolean returned = task.applyTo(p, monitor);
+				boolean returned = applyWithProgress(p, monitor, traceProgress);
 				if (traceQueue) {
 					if (returned) {
 						callbacksReturnedTrue++;
@@ -767,6 +769,19 @@ public class AutoAnalysisManager {
 			p.flushPrivateEventQueue(eventQueueID);
 			if (traceQueue) {
 				reportQueueProgress();
+			}
+		}
+
+		private boolean applyWithProgress(Program p, TaskMonitor monitor, boolean traceProgress) {
+			if (!traceProgress || task instanceof AnalysisTask) {
+				return task.applyTo(p, monitor);
+			}
+			if (task instanceof AnalysisWorkerCommand worker) {
+				// The worker uses the original monitor identity for cancellation ownership.
+				return worker.applyTo(p, monitor, true);
+			}
+			try (var progress = new AnalysisProgressMonitor(task.getName(), monitor)) {
+				return task.applyTo(p, progress);
 			}
 		}
 
@@ -1745,6 +1760,10 @@ public class AutoAnalysisManager {
 
 		@Override
 		public boolean applyTo(Program p, TaskMonitor analysisMonitor) {
+			return applyTo(p, analysisMonitor, false);
+		}
+
+		private boolean applyTo(Program p, TaskMonitor analysisMonitor, boolean traceProgress) {
 
 			synchronized (this) {
 				workerMonitor.removeCancelledListener(this);
@@ -1786,9 +1805,12 @@ public class AutoAnalysisManager {
 				Msg.debug(this, "Invoking analysis worker (" + worker.getWorkerName() + "): " +
 					worker.getClass());
 
-				JointTaskMonitor monitor = new JointTaskMonitor(workerMonitor, analysisMonitor);
-
-				returnValue = worker.analysisWorkerCallback(program, workerContext, monitor);
+				TaskMonitor monitor = new JointTaskMonitor(workerMonitor, analysisMonitor);
+				try (var progress = traceProgress
+						? new AnalysisProgressMonitor(getName(), monitor) : null) {
+					returnValue = worker.analysisWorkerCallback(program, workerContext,
+						progress == null ? monitor : progress);
+				}
 			}
 			catch (CancelledException e) {
 				// ignore
