@@ -28,6 +28,7 @@ import ghidra.util.task.TaskMonitor;
 public class AnalysisScheduler {
 	private AutoAnalysisManager analysisMgr;
 	private Analyzer analyzer;
+	final String checkpointKey;
 	private AddressSet removeSet;
 	private AddressSet addSet;
 
@@ -38,6 +39,7 @@ public class AnalysisScheduler {
 	AnalysisScheduler(AutoAnalysisManager analysisMgr, Analyzer analyzer) {
 		this.analysisMgr = analysisMgr;
 		this.analyzer = analyzer;
+		checkpointKey = analyzer.getClass().getName() + "|" + analyzer.getAnalysisType().getName() + "|" + analyzer.getName();
 		if (analyzer.getName().indexOf('.') >= 0) {
 			// Use of period will cause analyzer not to appear in options panel
 			throw new IllegalArgumentException("Analyzer name may not contain a period: " +
@@ -108,6 +110,20 @@ public class AnalysisScheduler {
 
 		removeSet.add(addr);
 
+		schedule();
+	}
+
+	synchronized void writePending(java.io.DataOutputStream out) throws java.io.IOException {
+		AnalysisQueueSnapshot.writeRanges(out, addSet);
+		AnalysisQueueSnapshot.writeRanges(out, removeSet);
+	}
+
+	synchronized void restorePending(AddressSet added, AddressSet removed) throws java.io.IOException {
+		if (!enabled || scheduled || !addSet.isEmpty() || !removeSet.isEmpty()) {
+			throw new java.io.IOException("Scheduler state changed for " + getName());
+		}
+		addSet = added;
+		removeSet = removed;
 		schedule();
 	}
 
@@ -188,14 +204,59 @@ public class AnalysisScheduler {
 		monitor.setProgress(0);
 		boolean result = false;
 		if (!saveAddSet.isEmpty()) {
-			result |= analyzer.added(program, saveAddSet, monitor, log);
+			var record = AnalysisWorkJournal.begin(checkpointKey, getName(), "added", program, saveAddSet);
+			try {
+				boolean value = analyzer.added(program, saveAddSet, monitor, log);
+				AnalysisWorkJournal.finish(record, value ? "returned-true" : "returned-false");
+				result |= value;
+			}
+			catch (CancelledException e) {
+				AnalysisWorkJournal.finish(record, "cancelled");
+				throw e;
+			}
+			catch (RuntimeException e) {
+				AnalysisWorkJournal.finish(record, "exception");
+				reportFailure("added", saveAddSet, e);
+				if (!saveRemoveSet.isEmpty()) {
+					var deferred = AnalysisWorkJournal.begin(checkpointKey, getName(), "removed", program, saveRemoveSet);
+					AnalysisWorkJournal.finish(deferred, "deferred");
+					reportFailure("pending-removed", saveRemoveSet, e);
+				}
+				throw e;
+			}
 		}
 
 		if (!saveRemoveSet.isEmpty()) {
-			result |= analyzer.removed(program, saveRemoveSet, monitor, log);
+			var record = AnalysisWorkJournal.begin(checkpointKey, getName(), "removed", program, saveRemoveSet);
+			try {
+				boolean value = analyzer.removed(program, saveRemoveSet, monitor, log);
+				AnalysisWorkJournal.finish(record, value ? "returned-true" : "returned-false");
+				result |= value;
+			}
+			catch (CancelledException e) {
+				AnalysisWorkJournal.finish(record, "cancelled");
+				throw e;
+			}
+			catch (RuntimeException e) {
+				AnalysisWorkJournal.finish(record, "exception");
+				reportFailure("removed", saveRemoveSet, e);
+				throw e;
+			}
 		}
 
 		return result;
+	}
+
+	private void reportFailure(String operation, AddressSetView input, RuntimeException cause) {
+		if (!Boolean.getBoolean("ghidra.analysis.checkpoint")) {
+			return;
+		}
+		Msg.error(this, "CHECKPOINT_ANALYZER_FAILURE task=%s operation=%s inputRanges=%d reason=%s"
+				.formatted(analyzer.getName(), operation, input.getNumAddressRanges(), cause));
+		for (AddressRange range : input.getAddressRanges()) {
+			Msg.info(this, "CHECKPOINT_ANALYZER_INPUT task=%s operation=%s from=%s to=%s"
+					.formatted(analyzer.getName(), operation, range.getMinAddress(), range.getMaxAddress()));
+		}
 	}
 
 	/**

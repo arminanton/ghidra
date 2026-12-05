@@ -131,6 +131,42 @@ public class AutoAnalysisManager {
 
 	boolean debugOn = false;
 	private int totalTaskTime = 0;
+	private long callbacksReturnedTrue, callbacksReturnedFalse, callbacksThrew;
+	private long lastQueueReport;
+	private boolean queueWasRestored;
+	private Runnable checkpointBoundary;
+
+	public void setCheckpointBoundary(Runnable callback) {
+		checkpointBoundary = callback;
+	}
+
+	public boolean writePendingQueue(java.nio.file.Path destination) throws java.io.IOException {
+		program.flushPrivateEventQueue(eventQueueID);
+		List<BackgroundCommand<Program>> pending;
+		synchronized (this) {
+			if (!listeners.isEmpty() || !yieldedTasks.isEmpty() || callbacksThrew != 0) {
+				return false;
+			}
+			pending = queue.snapshotInPriorityOrder();
+		}
+		return AnalysisQueueSnapshot.write(destination, program, pending, protectedLocations, callbacksReturnedTrue, callbacksReturnedFalse);
+	}
+
+	public void restorePendingQueue(java.nio.file.Path source) throws java.io.IOException {
+		program.flushPrivateEventQueue(eventQueueID);
+		if (!queue.isEmpty()) {
+			throw new java.io.IOException("Cannot restore over scheduled analysis work");
+		}
+		var schedulers = new HashMap<String, AnalysisScheduler>();
+		for (var list : taskArray) {
+			list.iterator().forEachRemaining(s -> schedulers.put(s.checkpointKey, s));
+		}
+		var restored = AnalysisQueueSnapshot.restore(source, program, schedulers);
+		protectedLocations = restored.protectedLocations();
+		callbacksReturnedTrue = restored.returnedTrue();
+		callbacksReturnedFalse = restored.returnedFalse();
+		queueWasRestored = true;
+	}
 
 	private volatile boolean ignoreChanges;
 	private boolean isEnabled = true; // used by testing via introspection
@@ -201,6 +237,20 @@ public class AutoAnalysisManager {
 
 	public MessageLog getMessageLog() {
 		return log;
+	}
+
+	/** Resolves the recorded class, type, and display name for a journaled callback. */
+	public Analyzer getCheckpointAnalyzer(String key) {
+		for (var list : taskArray) {
+			var iter = list.iterator();
+			while (iter.hasNext()) {
+				var scheduler = iter.next();
+				if (scheduler.checkpointKey.equals(key)) {
+					return scheduler.getAnalyzer();
+				}
+			}
+		}
+		return null;
 	}
 
 	public Analyzer getAnalyzer(String analyzerName) {
@@ -642,6 +692,19 @@ public class AutoAnalysisManager {
 		}
 	}
 
+	private synchronized void reportQueueProgress() {
+		int waiting = queue.size(), suspended = yieldedTasks.size();
+		long ended = callbacksReturnedTrue + callbacksReturnedFalse + callbacksThrew;
+		long known = ended + waiting + suspended;
+		long now = System.nanoTime();
+		if (lastQueueReport == 0 || waiting + suspended == 0 || now - lastQueueReport >= 5_000_000_000L) {
+			Msg.info(this, "Scheduler: %d/%d currently known tasks ended (%.1f%%), queued=%d suspended=%d returnedTrue=%d returnedFalse=%d threw=%d"
+					.formatted(ended, known, 100.0 * ended / known, waiting, suspended,
+						callbacksReturnedTrue, callbacksReturnedFalse, callbacksThrew));
+			lastQueueReport = now;
+		}
+	}
+
 	private class AnalysisTaskWrapper {
 
 		private final BackgroundCommand<Program> task;
@@ -660,11 +723,26 @@ public class AutoAnalysisManager {
 
 		void run(Program p, TaskMonitor monitor) {
 			startTime = System.currentTimeMillis();
+			boolean traceQueue = Boolean.getBoolean("ghidra.analysis.trace") || checkpointBoundary != null;
 			try {
-				task.applyTo(p, monitor);
+				boolean returned = task.applyTo(p, monitor);
+				if (traceQueue) {
+					if (returned) {
+						callbacksReturnedTrue++;
+					}
+					else {
+						callbacksReturnedFalse++;
+					}
+				}
 			}
 			catch (RuntimeException th) {
-				if (debugOn) {
+				if (traceQueue) {
+					callbacksThrew++;
+				}
+				if (Boolean.getBoolean("ghidra.analysis.checkpoint")) {
+					Msg.error(this, "CHECKPOINT_ANALYZER_FAILURE task=" + task.getName(), th);
+				}
+				if (debugOn || Boolean.getBoolean("ghidra.analysis.stopOnFailure")) {
 					throw th;
 				}
 				if (!p.isClosed() && !p.hasTerminatedTransaction()) {
@@ -678,6 +756,9 @@ public class AutoAnalysisManager {
 			timeAccumulator = 0;
 
 			p.flushPrivateEventQueue(eventQueueID);
+			if (traceQueue) {
+				reportQueueProgress();
+			}
 		}
 
 		void pauseTimer() {
@@ -731,6 +812,11 @@ public class AutoAnalysisManager {
 					return;
 				}
 				if (analysisThread == null) {
+					if (!queueWasRestored) {
+						callbacksReturnedTrue = callbacksReturnedFalse = 0;
+					}
+					callbacksThrew = lastQueueReport = 0;
+					queueWasRestored = false;
 					analysisThread = Thread.currentThread();
 				}
 				if (yield) {
@@ -757,6 +843,9 @@ public class AutoAnalysisManager {
 				}
 
 				activeTask.run(p, monitor);
+				if (!yield && checkpointBoundary != null && !monitor.isCancelled()) {
+					checkpointBoundary.run();
+				}
 
 				synchronized (this) {
 					activeTask = getNextTask(limitPriority, monitor);
