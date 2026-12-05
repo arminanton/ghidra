@@ -26,12 +26,15 @@ import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
-public class SwiftTypeMetadataAnalyzer extends AbstractAnalyzer {
+public class SwiftTypeMetadataAnalyzer extends AbstractAnalyzer
+		implements AnalyzerCheckpointState {
 
 	private static final String NAME = "Swift Type Metadata Analyzer";
 	private static final String DESCRIPTION = "Discovers Swift type metadata records.";
 
-	private SwiftTypeMetadata typeMetadata;
+	private boolean markupAttempted;
+	private boolean metadataApplied;
+	private boolean applicationFailed;
 
 	public SwiftTypeMetadataAnalyzer() {
 		super(NAME, DESCRIPTION, AnalyzerType.BYTE_ANALYZER);
@@ -47,14 +50,20 @@ public class SwiftTypeMetadataAnalyzer extends AbstractAnalyzer {
 	@Override
 	public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
 			throws CancelledException {
-		if (typeMetadata != null) {
+		if (markupAttempted) {
 			return true;
 		}
 		try {
-			typeMetadata = new SwiftTypeMetadata(program, monitor, log);
+			applicationFailed = true;
+			var typeMetadata = new SwiftTypeMetadata(program, monitor, log);
+			markupAttempted = true;
 			typeMetadata.markup();
+			monitor.checkCancelled();
+			metadataApplied = true;
+			applicationFailed = false;
 		}
 		catch (IOException e) {
+			log.appendException(e);
 			return false;
 		}
 		return true;
@@ -62,6 +71,29 @@ public class SwiftTypeMetadataAnalyzer extends AbstractAnalyzer {
 
 	@Override
 	public void analysisEnded(Program program) {
-		typeMetadata = null;
+		markupAttempted = false;
+		metadataApplied = false;
+		applicationFailed = false;
+	}
+
+	@Override
+	public int getCheckpointStateVersion() {
+		return 1;
+	}
+
+	@Override
+	public byte[] captureCheckpointState(Program program) {
+		// The database owns the markup. Only the once-per-session state needs to be restored.
+		return applicationFailed ? null : new byte[] { (byte) (metadataApplied ? 1 : 0) };
+	}
+
+	@Override
+	public void restoreCheckpointState(Program program, byte[] state) throws IOException {
+		if (state.length != 1 || (state[0] != 0 && state[0] != 1)) {
+			throw new IOException("Invalid Swift metadata checkpoint");
+		}
+		metadataApplied = state[0] == 1;
+		markupAttempted = metadataApplied;
+		applicationFailed = false;
 	}
 }
