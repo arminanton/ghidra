@@ -20,18 +20,39 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.zip.*;
 
+import ghidra.app.services.AnalyzerCheckpointState;
 import ghidra.framework.cmd.BackgroundCommand;
 import ghidra.program.model.address.*;
 import ghidra.program.model.listing.Program;
 
-/** Encodes only ordinary scheduled analyzer inputs. Other command types defer the checkpoint. */
+/** Encodes ordinary scheduled analyzer inputs and explicitly contributed private analyzer state. */
 final class AnalysisQueueSnapshot {
-	private static final String FORMAT = "Ghidra analysis queue 3";
+	private static final String LEGACY_FORMAT = "Ghidra analysis queue 3";
+	private static final String FORMAT = "Ghidra analysis queue 4";
+
+	private record Pending(AnalysisScheduler scheduler, AddressSet added, AddressSet removed) {}
+
+	private record AnalyzerState(int version, byte[] payload) {}
+
 
 	static boolean write(Path path, Program program, List<BackgroundCommand<Program>> pending,
-			AddressSetView protectedLocations, long returnedTrue, long returnedFalse) throws IOException {
+			Map<String, AnalysisScheduler> schedulers, AddressSetView protectedLocations,
+			long returnedTrue, long returnedFalse) throws IOException {
 		if (pending.isEmpty() || pending.stream().anyMatch(c -> c.getClass() != AnalysisTask.class)) {
 			return false;
+		}
+		var states = new TreeMap<String, AnalyzerState>();
+		for (var entry : participants(schedulers).entrySet()) {
+			var analyzer = entry.getValue();
+			int version = analyzer.getCheckpointStateVersion();
+			byte[] payload = analyzer.captureCheckpointState(program);
+			if (payload == null) {
+				return false;
+			}
+			if (version <= 0 || payload.length > AnalyzerCheckpointState.MAX_STATE_BYTES) {
+				throw new IOException("Invalid checkpoint state version or size for " + entry.getKey());
+			}
+			states.put(entry.getKey(), new AnalyzerState(version, payload.clone()));
 		}
 		try (var out = new DataOutputStream(new BufferedOutputStream(
 				new GZIPOutputStream(Files.newOutputStream(path))))) {
@@ -48,17 +69,28 @@ final class AnalysisQueueSnapshot {
 				out.writeInt(scheduler.getPriority());
 				scheduler.writePending(out);
 			}
+			out.writeInt(states.size());
+			for (var entry : states.entrySet()) {
+				out.writeUTF(entry.getKey());
+				var state = entry.getValue();
+				out.writeInt(state.version());
+				out.writeInt(state.payload().length);
+				out.write(state.payload());
+			}
 		}
 		return true;
 	}
 
-	record Restored(AddressSet protectedLocations, long returnedTrue, long returnedFalse) {}
+	record Restored(AddressSet protectedLocations, long returnedTrue, long returnedFalse,
+			int participatingAnalyzers) {}
 
 	static Restored restore(Path path, Program program, Map<String, AnalysisScheduler> schedulers)
 			throws IOException {
 		try (var in = new DataInputStream(new BufferedInputStream(
 				new GZIPInputStream(Files.newInputStream(path))))) {
-			if (!FORMAT.equals(in.readUTF()) || !in.readUTF().equals(program.getExecutableSHA256()) ||
+			String format = in.readUTF();
+			if ((!FORMAT.equals(format) && !LEGACY_FORMAT.equals(format)) ||
+				!in.readUTF().equals(program.getExecutableSHA256()) ||
 				!in.readUTF().equals(program.getLanguageID().toString())) {
 				throw new IOException("Incompatible queue or program identity");
 			}
@@ -71,19 +103,69 @@ final class AnalysisQueueSnapshot {
 			if (count <= 0 || count > schedulers.size()) {
 				throw new IOException("Invalid scheduler count " + count);
 			}
+			var pending = new ArrayList<Pending>(count);
+			var seen = new HashSet<String>();
 			for (int i = 0; i < count; i++) {
 				String name = in.readUTF();
-				var scheduler = schedulers.remove(name);
-				if (scheduler == null || scheduler.getPriority() != in.readInt()) {
-					throw new IOException("Missing or reordered analyzer " + name);
+				int priority = in.readInt();
+				var scheduler = schedulers.get(name);
+				if (!seen.add(name) || scheduler == null || scheduler.getPriority() != priority) {
+					throw new IOException("Missing, duplicate, or reordered analyzer " + name);
 				}
-				scheduler.restorePending(readRanges(in, program), readRanges(in, program));
+				pending.add(new Pending(scheduler, readRanges(in, program), readRanges(in, program)));
 			}
+			var participants = participants(schedulers);
+			var states = readStates(in, format, participants);
 			if (in.read() != -1) {
 				throw new IOException("Unexpected trailing queue data");
 			}
-			return new Restored(protectedLocations, returnedTrue, returnedFalse);
+			for (var entry : states.entrySet()) {
+				participants.get(entry.getKey()).restoreCheckpointState(program, entry.getValue());
+			}
+			for (var task : pending) {
+				task.scheduler().restorePending(task.added(), task.removed());
+			}
+			return new Restored(protectedLocations, returnedTrue, returnedFalse, participants.size());
 		}
+	}
+
+	private static Map<String, byte[]> readStates(DataInputStream in, String format,
+			Map<String, AnalyzerCheckpointState> participants) throws IOException {
+		int count = LEGACY_FORMAT.equals(format) ? 0 : in.readInt();
+		if (count != participants.size()) {
+			throw new IOException("Checkpoint participants changed or their private state is missing");
+		}
+		var states = new TreeMap<String, byte[]>();
+		for (int i = 0; i < count; i++) {
+			String key = in.readUTF();
+			int version = in.readInt();
+			int length = in.readInt();
+			var analyzer = participants.get(key);
+			if (analyzer == null || states.containsKey(key)) {
+				throw new IOException("Missing or duplicate checkpoint participant " + key);
+			}
+			if (version <= 0 || version != analyzer.getCheckpointStateVersion()) {
+				throw new IOException("Incompatible checkpoint state version for " + key);
+			}
+			if (length < 0 || length > AnalyzerCheckpointState.MAX_STATE_BYTES) {
+				throw new IOException("Invalid checkpoint state size for " + key);
+			}
+			byte[] payload = new byte[length];
+			in.readFully(payload);
+			states.put(key, payload);
+		}
+		return states;
+	}
+
+	private static Map<String, AnalyzerCheckpointState> participants(
+			Map<String, AnalysisScheduler> schedulers) {
+		var participants = new TreeMap<String, AnalyzerCheckpointState>();
+		for (var entry : schedulers.entrySet()) {
+			if (entry.getValue().getAnalyzer() instanceof AnalyzerCheckpointState analyzer) {
+				participants.put(entry.getKey(), analyzer);
+			}
+		}
+		return participants;
 	}
 
 	static void writeRanges(DataOutputStream out, AddressSetView set) throws IOException {
