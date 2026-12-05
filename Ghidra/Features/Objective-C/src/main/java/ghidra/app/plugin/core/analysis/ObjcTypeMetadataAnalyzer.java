@@ -15,6 +15,8 @@
  */
 package ghidra.app.plugin.core.analysis;
 
+import java.io.IOException;
+
 import ghidra.app.services.*;
 import ghidra.app.util.bin.format.objc.AbstractObjcTypeMetadata;
 import ghidra.app.util.bin.format.objc.objc1.Objc1Constants;
@@ -27,11 +29,14 @@ import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
-public class ObjcTypeMetadataAnalyzer extends AbstractAnalyzer {
+public class ObjcTypeMetadataAnalyzer extends AbstractAnalyzer
+		implements AnalyzerCheckpointState {
 	private static final String NAME = "Objective-C Type Metadata Analyzer";
 	private static final String DESCRIPTION = "Discovers Objective-C type metadata records.";
 
 	private AbstractObjcTypeMetadata typeMetadata;
+	private boolean metadataApplied;
+	private boolean applicationFailed;
 
 	public ObjcTypeMetadataAnalyzer() {
 		super(NAME, DESCRIPTION, AnalyzerType.BYTE_ANALYZER);
@@ -47,7 +52,7 @@ public class ObjcTypeMetadataAnalyzer extends AbstractAnalyzer {
 	@Override
 	public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
 			throws CancelledException {
-		if (typeMetadata != null) {
+		if (metadataApplied || typeMetadata != null) {
 			return true;
 		}
 		try {
@@ -59,22 +64,57 @@ public class ObjcTypeMetadataAnalyzer extends AbstractAnalyzer {
 			}
 			if (typeMetadata != null) {
 				typeMetadata.applyTo();
+				monitor.checkCancelled();
+				metadataApplied = true;
+				applicationFailed = false;
 			}
 			return true;
 		}
 		catch (CancelledException e) {
+			applicationFailed = true;
 			throw e;
 		}
 		catch (Exception e) {
+			applicationFailed = true;
+			log.appendException(e);
 			return false;
 		}
 	}
 
 	@Override
 	public void analysisEnded(Program program) {
-		if (typeMetadata != null) {
-			typeMetadata.close();
-			typeMetadata = null;
+		try {
+			if (typeMetadata != null) {
+				typeMetadata.close();
+			}
 		}
+		finally {
+			typeMetadata = null;
+			metadataApplied = false;
+			applicationFailed = false;
+		}
+	}
+
+	@Override
+	public int getCheckpointStateVersion() {
+		return 1;
+	}
+
+	@Override
+	public byte[] captureCheckpointState(Program program) {
+		// The database owns the markup. The parser graph and reader resources are transient.
+		return applicationFailed ? null : new byte[] { (byte) (metadataApplied ? 1 : 0) };
+	}
+
+	@Override
+	public void restoreCheckpointState(Program program, byte[] state) throws IOException {
+		if (state.length != 1 || (state[0] != 0 && state[0] != 1)) {
+			throw new IOException("Invalid Objective-C metadata checkpoint");
+		}
+		if (typeMetadata != null) {
+			throw new IOException("Cannot restore over an active Objective-C metadata parser");
+		}
+		metadataApplied = state[0] == 1;
+		applicationFailed = false;
 	}
 }
