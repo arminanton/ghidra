@@ -1,0 +1,60 @@
+name: Ghidra headless review tests
+
+on:
+  push:
+    branches: [ci/verify-headless-tests]
+
+permissions:
+  contents: read
+
+jobs:
+  headless-tests:
+    name: Headless tests (${{ matrix.scope }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scope: progress
+            revision: 93c903b924322d3006d12f262ffc25c9798cbf5c
+            tests: >-
+              --tests '*.AutoAnalysisWorkerTest.testProgressWithCancellationOnlyMonitor'
+          - scope: checkpoints
+            revision: 89c54a4a7cb39ff84e469a04f89e07e2b18ffa2a
+            tests: >-
+              --tests '*.AutoAnalysisWorkerTest.testRestorePendingAnalysisQueue'
+              --tests '*.AutoAnalysisWorkerTest.testCheckpointDeferredForArbitraryQueuedCommand'
+          - scope: analyzer-state
+            revision: 77572c4431a1b06cad52a3ffe936a4747029e5a5
+            tests: >-
+              --tests '*.AutoAnalysisWorkerTest.testCheckpointRestoresStateForAnalyzerWithoutPendingWork'
+          - scope: final-stack
+            revision: 08ea6ad144451dff177bbd5336571ac0eac94b84
+            tests: >-
+              --tests '*.AutoAnalysisWorkerTest.testProgressWithCancellationOnlyMonitor'
+              --tests '*.AutoAnalysisWorkerTest.testRestorePendingAnalysisQueue'
+              --tests '*.AutoAnalysisWorkerTest.testCheckpointDeferredForArbitraryQueuedCommand'
+              --tests '*.AutoAnalysisWorkerTest.testCheckpointRestoresStateForAnalyzerWithoutPendingWork'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Read Ghidra JDK version
+        run: echo "JDK_VER=$(awk -F'=' '$1=="application.java.min" {print $2}' Ghidra/application.properties)" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ env.JDK_VER }}
+      - name: Fetch dependencies
+        run: ./gradlew -I gradle/support/fetchDependencies.gradle -DhideDownloadProgress -DnoEclipse
+      - name: Run existing integration test methods
+        run: xvfb-run -a ./gradlew :Base:integrationTest ${{ matrix.tests }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: headless-test-results-${{ matrix.scope }}
+          path: Ghidra/Features/Base/build/test-results/integrationTest/TEST-*.xml
+          if-no-files-found: warn
+          retention-days: 14
