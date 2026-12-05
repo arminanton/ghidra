@@ -21,6 +21,7 @@ import java.awt.Window;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 
 import org.junit.*;
 
@@ -29,14 +30,16 @@ import ghidra.app.plugin.core.analysis.*;
 import ghidra.app.plugin.core.codebrowser.CodeBrowserPlugin;
 import ghidra.app.plugin.core.disassembler.DisassemblerPlugin;
 import ghidra.app.plugin.core.navigation.NextPrevAddressPlugin;
-import ghidra.app.services.ProgramManager;
+import ghidra.app.services.*;
 import ghidra.app.util.importer.AnalysisProgressMonitor;
+import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.cmd.BackgroundCommand;
 import ghidra.framework.options.Options;
 import ghidra.framework.plugintool.PluginTool;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressFactory;
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Program;
 import ghidra.test.*;
@@ -150,6 +153,73 @@ public class AutoAnalysisWorkerTest extends AbstractGhidraHeadedIntegrationTest 
 		}
 		finally {
 			builder.dispose();
+		}
+	}
+
+	@Test
+	public void testCheckpointRestoresStateForAnalyzerWithoutPendingWork() throws Exception {
+		ToyProgramBuilder builder = newCheckpointProgram();
+		ToyProgramBuilder restoredBuilder = newCheckpointProgram();
+		Path snapshot = createTempFileForTest("queue").toPath();
+		try {
+			var manager = AutoAnalysisManager.getAnalysisManager(builder.getProgram());
+			var participant = new CheckpointAnalyzer();
+			participant.cursor = 37;
+			addCheckpointParticipant(manager, participant);
+			manager.blockAdded(new AddressSet(builder.addr("0x1000")));
+			assertTrue(manager.writePendingQueue(snapshot));
+
+			var restored = AutoAnalysisManager.getAnalysisManager(restoredBuilder.getProgram());
+			var restoredParticipant = new CheckpointAnalyzer();
+			addCheckpointParticipant(restored, restoredParticipant);
+			assertEquals(0, restoredParticipant.cursor);
+			restored.restorePendingQueue(snapshot);
+			assertEquals(37, restoredParticipant.cursor);
+		}
+		finally {
+			builder.dispose();
+			restoredBuilder.dispose();
+		}
+	}
+
+	private void addCheckpointParticipant(AutoAnalysisManager manager, CheckpointAnalyzer analyzer)
+			throws Exception {
+		var participants = new AnalysisTaskList(manager, "test checkpoint participant");
+		participants.add(analyzer);
+
+		// Add a participant without changing the manager's routing for block-added work.
+		var taskLists = (AnalysisTaskList[]) getInstanceField("taskArray", manager);
+		var extendedLists = Arrays.copyOf(taskLists, taskLists.length + 1);
+		extendedLists[taskLists.length] = participants;
+		setInstanceField("taskArray", manager, extendedLists);
+	}
+
+	private static class CheckpointAnalyzer extends AbstractAnalyzer
+			implements AnalyzerCheckpointState {
+		private int cursor;
+
+		CheckpointAnalyzer() {
+			super("Test checkpoint state", "Tracks private state", AnalyzerType.BYTE_ANALYZER);
+		}
+
+		@Override
+		public boolean added(Program p, AddressSetView set, TaskMonitor monitor, MessageLog log) {
+			return true;
+		}
+
+		@Override
+		public int getCheckpointStateVersion() {
+			return 1;
+		}
+
+		@Override
+		public byte[] captureCheckpointState(Program p) {
+			return new byte[] { (byte) cursor };
+		}
+
+		@Override
+		public void restoreCheckpointState(Program p, byte[] state) {
+			cursor = state[0];
 		}
 	}
 
