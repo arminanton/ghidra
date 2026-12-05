@@ -22,6 +22,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import org.junit.*;
 
@@ -98,12 +100,23 @@ public class AutoAnalysisWorkerTest extends AbstractGhidraHeadedIntegrationTest 
 	@Test
 	public void testProgressWithCancellationOnlyMonitor() throws Exception {
 		TaskMonitorAdapter delegate = new TaskMonitorAdapter(true);
-		try (var progress = new AnalysisProgressMonitor("analysis test", delegate)) {
+		AtomicLong clock = new AtomicLong();
+		LongSupplier nanoTime = clock::get;
+		var constructor = AnalysisProgressMonitor.class.getDeclaredConstructor(String.class,
+			TaskMonitor.class, LongSupplier.class);
+		constructor.setAccessible(true);
+		try (var progress = constructor.newInstance("analysis test", delegate, nanoTime)) {
 			progress.initialize(10, "Resolving references");
 			progress.setProgress(3);
 			progress.incrementProgress(1);
 			String report = (String) invokeInstanceMethod("snapshot", progress);
 			assertTrue(report, report.contains("Resolving references, phase 4/10"));
+			assertFalse(report, report.contains("phase ETA"));
+
+			clock.set(1_000_000_000L);
+			progress.incrementProgress(1);
+			report = (String) invokeInstanceMethod("snapshot", progress);
+			assertTrue(report, report.contains("phase 5/10"));
 			assertTrue(report, report.contains("phase ETA"));
 
 			progress.setIndeterminate(true);

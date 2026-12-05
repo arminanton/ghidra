@@ -715,8 +715,8 @@ public class AutoAnalysisManager {
 		long now = System.nanoTime();
 		if (lastQueueReport == 0 || waiting + suspended == 0 || now - lastQueueReport >= 5_000_000_000L) {
 			Msg.info(this, "Scheduler: %d/%d currently known tasks ended (%.1f%%), queued=%d suspended=%d returnedTrue=%d returnedFalse=%d threw=%d"
-					.formatted(ended, known, 100.0 * ended / known, waiting, suspended,
-						callbacksReturnedTrue, callbacksReturnedFalse, callbacksThrew));
+					.formatted(ended, known, AnalysisProgressMonitor.percentForDisplay(ended, known),
+						waiting, suspended, callbacksReturnedTrue, callbacksReturnedFalse, callbacksThrew));
 			lastQueueReport = now;
 		}
 	}
