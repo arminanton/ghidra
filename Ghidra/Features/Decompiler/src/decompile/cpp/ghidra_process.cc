@@ -16,6 +16,9 @@
 #include "ghidra_process.hh"
 #include "flow.hh"
 #include "blockaction.hh"
+#ifdef GHIDRA_HOSTED_WASM
+#include <limits>
+#endif
 
 #ifdef _WINDOWS
 #include <fcntl.h>
@@ -24,6 +27,22 @@
 
 #ifdef __REMOTE_SOCKET__
 #include "ifacedecomp.hh"
+#endif
+
+#include "hosted_yield.hh"
+
+#ifdef GHIDRA_HOSTED_WASM
+namespace {
+const ghidra::Funcdata *activeHostedFunction;
+class HostedFunctionGuard {
+  const ghidra::Funcdata *previous;
+public:
+  explicit HostedFunctionGuard(const ghidra::Funcdata *current) : previous(activeHostedFunction) {
+    activeHostedFunction = current;
+  }
+  ~HostedFunctionGuard() { activeHostedFunction = previous; }
+};
+}
 #endif
 
 namespace ghidra {
@@ -295,6 +314,9 @@ void DecompileAt::rawAction(void)
     s << addr.getSpace()->getName() << " may not be a global space in the spec file.";
     throw LowlevelError(s.str());
   }
+#ifdef GHIDRA_HOSTED_WASM
+  HostedFunctionGuard active(fd);
+#endif
   if (!fd->isProcStarted()) {
 #ifdef __REMOTE_SOCKET__
     connect_to_console(fd);
@@ -508,12 +530,86 @@ static void segvHandler(int4 sig)
 
 } // End namespace ghidra
 
+
+#ifdef GHIDRA_HOSTED_WASM
+namespace {
+alignas(16) unsigned char asyncifyArea[1024 * 1024];
+unsigned int attempts;
+unsigned int checkpointAfter;
+unsigned int checkpointMode;
+unsigned int removalCount;
+unsigned int workUnits;
+}
+
+extern "C" void decompiler_checkpoint(unsigned int count, int blocks, int heritagePass, int varnodes,
+    unsigned int gate, unsigned int removals, unsigned int work, unsigned int phase)
+    __attribute__((import_module("env"),import_name("decompiler_checkpoint")));
+
+extern "C" unsigned char *decompiler_asyncify_area() { return asyncifyArea; }
+extern "C" unsigned int decompiler_asyncify_capacity() { return sizeof(asyncifyArea); }
+extern "C" unsigned int decompiler_rule_attempts() { return attempts; }
+extern "C" unsigned int decompiler_removals() { return removalCount; }
+extern "C" unsigned int decompiler_work_units() { return workUnits; }
+extern "C" void decompiler_configure(unsigned int after, unsigned int mode)
+{
+  checkpointAfter = after;
+  checkpointMode = mode;
+}
+
+namespace ghidra {
+static void hostedBoundary(const Funcdata &data,unsigned int gate,HostedWork phase)
+{
+  cout.flush();
+  decompiler_checkpoint(attempts,data.getBasicBlocks().getSize(),data.getHeritagePass(),
+      data.numVarnodes(),gate,removalCount,workUnits,static_cast<unsigned int>(phase));
+}
+
+static unsigned int countHostedUnit(unsigned int &counter)
+{
+  if (counter == std::numeric_limits<unsigned int>::max())
+    throw LowlevelError("Hosted progress exceeds its checkpoint counter range");
+  return ++counter;
+}
+
+void recordHostedRuleBoundary(const Funcdata &data)
+{
+  if (activeHostedFunction == nullptr)
+    return;
+  if (countHostedUnit(attempts) == checkpointAfter && checkpointMode == 0) {
+    countHostedUnit(workUnits);
+    hostedBoundary(data,0,HostedWork::rule);
+    return;
+  }
+  recordHostedWork(HostedWork::rule);
+}
+
+void recordHostedEarlyRemoval(const Funcdata &data)
+{
+  if (activeHostedFunction == nullptr)
+    return;
+  countHostedUnit(removalCount);
+  if (checkpointMode == 1 && checkpointAfter != 0 && attempts >= checkpointAfter)
+    hostedBoundary(data,1,HostedWork::rule);
+}
+
+void recordHostedWork(HostedWork phase)
+{
+  if (activeHostedFunction != nullptr && countHostedUnit(workUnits) == checkpointAfter && checkpointMode == 2)
+    hostedBoundary(*activeHostedFunction,2,phase);
+}
+} // namespace ghidra
+
+extern "C" int decompile_hosted()
+#else
 int main(int argc,char **argv)
+#endif
 
 {
   using namespace ghidra;
 
+#ifndef GHIDRA_HOSTED_WASM
   signal(SIGSEGV, &segvHandler);  // Exit on SEGV errors
+#endif
 #ifdef _WINDOWS
   // Force i/o streams to be in binary mode
   _setmode(_fileno(stdin), _O_BINARY);
@@ -527,4 +623,5 @@ int main(int argc,char **argv)
     status = GhidraCapability::readCommand(cin,cout);
   }
   GhidraCapability::shutDown();
+  return 0;
 }

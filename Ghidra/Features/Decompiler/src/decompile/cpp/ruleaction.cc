@@ -20,6 +20,10 @@
 
 namespace ghidra {
 
+#ifdef GHIDRA_HOSTED_WASM
+void recordHostedEarlyRemoval(const Funcdata &data);
+#endif
+
 /// \class RuleEarlyRemoval
 /// \brief Get rid of unused PcodeOp objects where we can guarantee the output is unused
 void RuleEarlyRemoval::getOpList(vector<uint4> &oplist) const
@@ -58,7 +62,10 @@ int4 RuleEarlyRemoval::applyOp(PcodeOp *op,Funcdata &data)
     if (!data.deadRemovalAllowedSeen(spc))
       return 0;
 
-  data.opDestroy(op);		// Get rid of unused op
+  data.opDestroy(op);
+#ifdef GHIDRA_HOSTED_WASM
+  recordHostedEarlyRemoval(data);
+#endif		// Get rid of unused op
   return 1;
 }
 

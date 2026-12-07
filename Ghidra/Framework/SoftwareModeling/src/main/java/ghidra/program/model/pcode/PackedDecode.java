@@ -254,6 +254,11 @@ public class PackedDecode implements Decoder, Closeable {
 		return (inStream == null);
 	}
 
+	/** Return a copy of the eagerly ingested encoded document, without its padding. */
+	public byte[] copyIngestedBytes() {
+		return inStream.copyIngestedBytes();
+	}
+
 	@Override
 	public int peekElement() throws DecoderException {
 		byte header1 = endPos.getByte();
