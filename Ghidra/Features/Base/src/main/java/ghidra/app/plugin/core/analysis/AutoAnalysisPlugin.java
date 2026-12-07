@@ -66,12 +66,14 @@ import ghidra.util.task.TaskLauncher;
 //@formatter:on
 public class AutoAnalysisPlugin extends Plugin implements AutoAnalysisManagerListener {
 
+	static final String SHOW_ANALYSIS_STATUS = "Show Analysis Status";
 	private static final String SHOW_ANALYSIS_OPTIONS = "Show Analysis Options";
 	private static final String ANALYZE_GROUP_NAME = "Analyze";
 
 	static final String OPTIONS_OWNER = "Analysis Options";
 
 	private DockingAction autoAnalyzeAction;
+	private final AnalysisStatusProvider analysisStatusProvider;
 
 	private HelpLocation helpLocation;
 
@@ -80,6 +82,9 @@ public class AutoAnalysisPlugin extends Plugin implements AutoAnalysisManagerLis
 
 	public AutoAnalysisPlugin(PluginTool tool) {
 		super(tool);
+
+		analysisStatusProvider = new AnalysisStatusProvider(tool, getName());
+		tool.addComponentProvider(analysisStatusProvider, false);
 
 		findAnalyzers();
 		createActions();
@@ -132,6 +137,16 @@ public class AutoAnalysisPlugin extends Plugin implements AutoAnalysisManagerLis
 				.menuGroup(ANALYZE_GROUP_NAME, "" + subGroupIndex++)
 				.withContext(ListingActionContext.class, true)
 				.onAction(c -> analyzeAllCallback())
+				.buildAndInstall(tool);
+
+		new ActionBuilder(SHOW_ANALYSIS_STATUS, getName())
+				.menuPath("&Analysis", "Analysis Status")
+				.menuGroup(ANALYZE_GROUP_NAME, "" + subGroupIndex)
+				.helpLocation(AnalysisStatusProvider.HELP)
+				.onAction(c -> {
+					analysisStatusProvider.setVisible(true);
+					analysisStatusProvider.requestFocus();
+				})
 				.buildAndInstall(tool);
 
 		tool.setMenuGroup(new String[] { "Analysis", "One Shot" }, ANALYZE_GROUP_NAME);
@@ -235,6 +250,7 @@ public class AutoAnalysisPlugin extends Plugin implements AutoAnalysisManagerLis
 	}
 
 	protected void programClosed(Program program) {
+		analysisStatusProvider.programClosed(program);
 
 		if (AutoAnalysisManager.hasAutoAnalysisManager(program)) {
 			AutoAnalysisManager analysisMgr = AutoAnalysisManager.getAnalysisManager(program);
@@ -251,6 +267,7 @@ public class AutoAnalysisPlugin extends Plugin implements AutoAnalysisManagerLis
 			case ProgramAddedToPluginEvent ev -> programAddedTo(ev.getProgram(), ev.analyze());
 			case ProgramActivatedPluginEvent ev -> {
 				Program program = ev.getActiveProgram();
+				analysisStatusProvider.programActivated(program);
 				if (program == null) {
 					removeOneShotActions();
 				}
@@ -269,6 +286,12 @@ public class AutoAnalysisPlugin extends Plugin implements AutoAnalysisManagerLis
 				/* do nothing */
 			}
 		}
+	}
+
+	@Override
+	protected void dispose() {
+		analysisStatusProvider.dispose();
+		super.dispose();
 	}
 
 	protected void programOpened(final Program program) {
