@@ -16,6 +16,7 @@
 package ghidra.app.util.headless;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.*;
 
 import generic.jar.ResourceFile;
@@ -83,6 +84,16 @@ public class HeadlessOptions {
 	// -cspec
 	CompilerSpec compilerSpec;
 
+	// -analysisStatus
+	Path analysisStatusFile;
+
+	// -analysisCheckpointDirectory and -analysisCheckpointInterval
+	Path analysisCheckpointDirectory;
+	Integer analysisCheckpointInterval;
+
+	// -resumeAnalysisCheckpoint
+	Path resumeAnalysisCheckpoint;
+
 	// -analysisTimeoutPerFile
 	int perFileTimeout;
 
@@ -143,6 +154,10 @@ public class HeadlessOptions {
 		analyze = true;
 		language = null;
 		compilerSpec = null;
+		analysisStatusFile = null;
+		analysisCheckpointDirectory = null;
+		analysisCheckpointInterval = null;
+		resumeAnalysisCheckpoint = null;
 		perFileTimeout = -1;
 		keystore = null;
 		connectUserID = null;
@@ -154,6 +169,14 @@ public class HeadlessOptions {
 		maxcpu = 0;
 		loaderClass = null;
 		loaderArgs = null;
+	}
+
+	/**
+	 * Set the file that receives the latest atomically published auto-analysis status.
+	 * @param path destination file, or null to disable publication
+	 */
+	public void setAnalysisStatusFile(Path path) {
+		analysisStatusFile = path == null ? null : path.toAbsolutePath().normalize();
 	}
 
 	/**
