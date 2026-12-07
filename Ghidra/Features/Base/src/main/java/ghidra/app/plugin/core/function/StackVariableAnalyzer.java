@@ -18,6 +18,7 @@ package ghidra.app.plugin.core.function;
 import java.util.*;
 
 import ghidra.app.cmd.function.NewFunctionStackAnalysisCmd;
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.services.*;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.cmd.BackgroundCommand;
@@ -27,6 +28,7 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Program;
 import ghidra.util.Msg;
 import ghidra.util.exception.CancelledException;
+import ghidra.util.task.CancelOnlyWrappingTaskMonitor;
 import ghidra.util.task.TaskMonitor;
 
 public class StackVariableAnalyzer extends AbstractAnalyzer {
@@ -51,18 +53,26 @@ public class StackVariableAnalyzer extends AbstractAnalyzer {
 
 	@Override
 	public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log) throws CancelledException {
-		BackgroundCommand<Program> cmd;
-
-		// first split out all the function locations, make those the starts
-		// remove those from the bodies from the given set of addresses
-		Set<Address> locations = new HashSet<Address>();
+		Set<Address> locations = new HashSet<>();
 		findDefinedFunctions(program, set, locations, monitor);
+		monitor.initialize(locations.size());
 
-		int locationCount = locations.size();
-		monitor.initialize(locationCount);
+		if (AutoAnalysisManager.getAnalysisManager(program).hasCheckpointBoundary()) {
+			// Per-function stack analysis allocates database symbol IDs while it runs.
+			// Restore must allocate those IDs in the same order as the original invocation.
+			var subtask = new CancelOnlyWrappingTaskMonitor(monitor);
+			for (Address address : new TreeSet<>(locations)) {
+				monitor.checkCancelled();
+				monitor.setMessage("Stack " + address);
+				analyzeLocation(program, address, null, subtask);
+				monitor.incrementProgress(1);
+			}
+			return true;
+		}
+
 		try {
 			monitor.setMessage(getName());
-			AddressSetView resultSet = runParallelAddressAnalysis(program, locations, null, maxThreadCount, monitor);
+			runParallelAddressAnalysis(program, locations, null, maxThreadCount, monitor);
 		}
 		catch (Exception e) {
 			Msg.error(this, "caught exception", e);
