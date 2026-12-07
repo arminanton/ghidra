@@ -6,9 +6,9 @@ Status checked December 7, 2026. These seven pull requests target `NationalSecur
 
 | Upstream PR | Contribution | GitHub stage | Technical recommendation |
 |---|---|---|---|
-| [#10416](https://github.com/NationalSecurityAgency/ghidra/pull/10416) | Add committed database snapshots that preserve source undo and redo history | Draft | Ready for author review |
-| [#10414](https://github.com/NationalSecurityAgency/ghidra/pull/10414) | Preserve end-of-stream when reading XML load-image bytes | Draft | Ready for author review |
-| [#10415](https://github.com/NationalSecurityAgency/ghidra/pull/10415) | Avoid repeated operand walks in Objective-C message analysis | Draft | Ready for author review |
+| [#10416](https://github.com/NationalSecurityAgency/ghidra/pull/10416) | Add committed database snapshots that preserve source undo and redo history | Open for review | Author reviewed; upstream review requested |
+| [#10414](https://github.com/NationalSecurityAgency/ghidra/pull/10414) | Preserve end-of-stream when reading XML load-image bytes | Open for review | Author reviewed; upstream review requested |
+| [#10415](https://github.com/NationalSecurityAgency/ghidra/pull/10415) | Avoid repeated operand walks in Objective-C message analysis | Open for review | Author reviewed; upstream review requested |
 | [#10394](https://github.com/NationalSecurityAgency/ghidra/pull/10394) | Skip protected-range scans for empty built-in Call Fixup batches | Open for review | Ready for author review |
 | [#10395](https://github.com/NationalSecurityAgency/ghidra/pull/10395) | Keep the first method argument for Objective-C selector stubs | Open for review | Ready for author review |
 | [#10393](https://github.com/NationalSecurityAgency/ghidra/pull/10393) | Report headless import and analyzer progress | Open for review | Further evidence or a scope decision |
