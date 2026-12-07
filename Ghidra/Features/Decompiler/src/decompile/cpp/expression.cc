@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "expression.hh"
+#include "hosted_yield.hh"
 #include "database.hh"
 
 namespace ghidra {
@@ -252,6 +253,10 @@ void TermOrder::collect(void)
     opstack.pop_back();
     multstack.pop_back();
     for(int4 i=0;i<curop->numInput();++i) {
+#ifdef GHIDRA_HOSTED_WASM
+      if (i != 0)
+        recordHostedWork(HostedWork::termOperand);
+#endif
       curvn = curop->getIn(i);	// curvn is a node of the subtree IF
       if (!curvn->isWritten()) { // curvn is not defined by another operation
 	terms.emplace_back(curop,i,multop);
@@ -279,6 +284,10 @@ void TermOrder::collect(void)
       opstack.push_back(subop);
       multstack.push_back(multop);
     }
+#ifdef GHIDRA_HOSTED_WASM
+    if (curop->numInput() != 0)
+      recordHostedWork(HostedWork::termOperand);
+#endif
   }
 }
 

@@ -20,6 +20,10 @@
 
 namespace ghidra {
 
+#ifdef GHIDRA_HOSTED_WASM
+void recordHostedRuleBoundary(const Funcdata &data);
+#endif
+
 /// Specify the name, group, and properties of the Action
 /// \param f is the collection of property flags
 /// \param nm is the Action name
@@ -844,7 +848,12 @@ int4 ActionPool::processOp(PcodeOp *op,Funcdata &data)
 	return -1;
       }
 #endif
-      if (op->isDead()) break;
+      if (op->isDead()) {
+#ifdef GHIDRA_HOSTED_WASM
+        recordHostedRuleBoundary(data);
+#endif
+        break;
+      }
       if (opc != op->code()) {	// Set of rules to apply to this op has changed
         opc = op->code();
         rule_index = 0;		
@@ -854,6 +863,9 @@ int4 ActionPool::processOp(PcodeOp *op,Funcdata &data)
     else if (opc != op->code()) {
       throw LowlevelError("ERROR: Rule " + rl->getName() + " changed op without returning result of 1!");
     }
+#endif
+#ifdef GHIDRA_HOSTED_WASM
+    recordHostedRuleBoundary(data);
 #endif
   }
   op_state++;

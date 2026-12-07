@@ -2145,7 +2145,14 @@ void FspecSpace::encodeAttributes(Encoder &encoder,uintb offset,int4 size) const
     AddrSpace *id = fc->getEntryAddress().getSpace();
     encoder.writeSpace(ATTRIB_SPACE, id);
     encoder.writeUnsignedInteger(ATTRIB_OFFSET, fc->getEntryAddress().getOffset());
+#ifdef GHIDRA_HOSTED_WASM
+    // This annotation wraps an internal FuncCallSpecs pointer. The packed HighFunction
+    // exposes the called address instead. Match the reference width used on the
+    // supported 64-bit desktop hosts without leaking the worker's wasm32 pointer size.
+    encoder.writeSignedInteger(ATTRIB_SIZE, 8);
+#else
     encoder.writeSignedInteger(ATTRIB_SIZE, size);
+#endif
   }
 }
 

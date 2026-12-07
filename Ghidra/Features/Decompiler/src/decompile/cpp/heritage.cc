@@ -17,6 +17,8 @@
 #include "funcdata.hh"
 #include "prefersplit.hh"
 
+#include "hosted_yield.hh"
+
 namespace ghidra {
 
 /// Update disjoint cover making sure (addr,size) is contained in a single element and return
@@ -2597,7 +2599,15 @@ void Heritage::placeMultiequals(void)
   vector<Varnode *> inputvars;
   vector<Varnode *> removevars;
 
-  for(iter=disjoint.begin();iter!=disjoint.end();++iter) { 
+#ifdef GHIDRA_HOSTED_WASM
+  bool examined = false;
+#endif
+  for(iter=disjoint.begin();iter!=disjoint.end();++iter) {
+#ifdef GHIDRA_HOSTED_WASM
+    if (examined)
+      recordHostedWork(HostedWork::heritagePhiRange);
+    examined = true;
+#endif
     int4 max = collect(*iter,readvars,writevars,inputvars,removevars); // Collect reads/writes
     if ((*iter).size > 4 && max < (*iter).size) {
       TaskList::iterator refiter = refinement(iter,readvars,writevars,inputvars);
@@ -2633,6 +2643,10 @@ void Heritage::placeMultiequals(void)
       fd->opInsertBegin(multiop,bl);	// Insert at beginning of block
     }
   }
+#ifdef GHIDRA_HOSTED_WASM
+  if (examined)
+    recordHostedWork(HostedWork::heritagePhiRange);
+#endif
   merge.clear();
 }
 
@@ -2691,7 +2705,15 @@ void Heritage::heritage(void)
     iter = fd->beginLoc(info->space);
     enditer = fd->endLoc(info->space);
 
+#ifdef GHIDRA_HOSTED_WASM
+    bool examined = false;
+#endif
     while(iter != enditer) {
+#ifdef GHIDRA_HOSTED_WASM
+      if (examined)
+        recordHostedWork(HostedWork::heritageVarnode);
+      examined = true;
+#endif
       vn = *iter++;
       if ((!vn->isWritten())&&vn->hasNoDescend()&&(!vn->isUnaffected())&&(!vn->isInput()))
 	continue;
@@ -2722,6 +2744,10 @@ void Heritage::heritage(void)
 	}
       }
     }
+#ifdef GHIDRA_HOSTED_WASM
+    if (examined)
+      recordHostedWork(HostedWork::heritageVarnode);
+#endif
 
     if (needwarning) {
       if (!info->warningissued) {
