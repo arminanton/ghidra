@@ -77,6 +77,10 @@ for common use cases.
         [<a href="#-noanalysis">-noanalysis</a>]
         [<a href="#-processor-languageid">-processor &lt;languageID&gt;</a>]
         [<a href="#-cspec-compilerspecid">-cspec &lt;compilerSpecID&gt;</a>]
+        [<a href="#-analysisstatus-path-to-json-status-file">-analysisStatus &lt;path to JSON status file&gt;</a>]
+        [<a href="#-analysischeckpointdirectory-path-to-directory">-analysisCheckpointDirectory &lt;path to directory&gt;</a>]
+        [<a href="#-analysischeckpointinterval-minimum-seconds-between-saves">-analysisCheckpointInterval &lt;minimum seconds between saves&gt;</a>]
+        [<a href="#-resumeanalysischeckpoint-path-to-saved-checkpoint-generation">-resumeAnalysisCheckpoint &lt;path to saved checkpoint generation&gt;</a>]
         [<a href="#-analysistimeoutperfile-timeout-in-seconds">-analysisTimeoutPerFile &lt;timeout in seconds&gt;</a>]
         [<a href="#-allowAllAccess">-allowAllAccess</a>]
         [<a href="#-keystore-keystorepath">-keystore &lt;KeystorePath&gt;</a>]
@@ -337,6 +341,58 @@ For example:
 
 _Note: The [`-cspec`][cspec] parameter may __not__ be used without specifying the 
 [`-processor`][processor] parameter._
+
+### `-analysisStatus <path to JSON status file>`
+Writes a machine-readable view of the current program's automatic analysis. The parent directory
+must already exist. Use a different destination for each concurrent headless process. Ghidra
+atomically replaces the file at analysis start, approximately once per second during analysis,
+and when analysis returns. The file describes the current or most recently analyzed program when
+processing multiple programs in one invocation. Import, post-scripts, project save and
+`-noanalysis` invocations do not publish analysis status.
+
+The JSON includes the schema version, program, process ID, sample time, initial mapped and
+executable address counts, known function count and the native scheduler's status. Analyzer
+progress is scoped to the current analyzer phase. Its denominator and the pending queue can
+change when analysis discovers further work.
+
+The checkpoint object reports whether checkpointing is enabled, the most recent save attempt
+and its current phase or deferral reason, and the last published database-and-queue generation.
+Use the generation and the age at sample time to assess how much time has elapsed since the
+latest recovery point. A long callback can delay the next eligible save. This option observes
+checkpoints enabled through `support/checkpoint/ghidra-checkpoint` and does not enable
+checkpointing by itself. That launcher exposes the same Java report through `--status WORKSPACE`,
+together with the sample age and workspace lock status. A sample left after interruption
+describes the last observed analysis, while the generation remains the recovery point.
+
+### `-analysisCheckpointDirectory <path to directory>`
+Publish resumable generations while analyzing one program in a writable local project. Use one
+regular input with `-import` or an exact name with `-process`. Ghidra writes a packed program and
+its scheduler state together with checksums at eligible analysis boundaries. A
+`checkpoint-...` directory is published atomically after the files are written. Use a separate
+directory per invocation. When provided, `-analysisStatus` reports the last published generation
+and any reason a checkpoint attempt is deferred.
+
+### `-analysisCheckpointInterval <minimum seconds between saves>`
+Set the minimum interval after each successful save. The default is 300 seconds. A value of
+zero requests a save at each eligible boundary. Analysis in progress and active transactions
+can delay publication. This option requires `-analysisCheckpointDirectory` or
+`-resumeAnalysisCheckpoint`.
+
+### `-resumeAnalysisCheckpoint <path to saved checkpoint generation>`
+Verify the checksums, load the generation's packed program and restore its pending queue in a
+new local project. Ghidra uses the saved program and analyzer configuration. Specify a project
+name that is not already in use. The recovery generation is kept and the resulting program is
+saved to the new project. Ghidra publishes any further checkpoints alongside the selected
+generation by default. Use `-analysisCheckpointDirectory` to choose a different output location.
+
+This option takes the place of `-import` and `-process`. The recovery branch also disallows
+pre-scripts, loader and language overrides, and deletion options. Post-scripts can run after
+analysis. Ghidra reports a failure when integrity checks, restored analysis, or saving fails.
+
+```sh
+analyzeHeadless /work original -import /input/program -analysisCheckpointDirectory /work/checkpoints
+analyzeHeadless /work recovered -resumeAnalysisCheckpoint /work/checkpoints/"$generation"
+```
 
 ### `-analysisTimeoutPerFile <timeout in seconds>`
 Sets a timeout value (in seconds) for analysis. If analysis on a file exceeds the specified time, 

@@ -18,6 +18,7 @@ package ghidra.app.util.headless;
 import java.io.File;
 import java.io.IOException;
 import java.net.*;
+import java.nio.file.Path;
 import java.util.*;
 
 import generic.stl.Pair;
@@ -60,6 +61,10 @@ public class AnalyzeHeadless implements GhidraLaunchable {
 		NO_ANALYSIS("-noanalysis", false),
 		PROCESSOR("-processor", true, "<languageID>"),
 		CSPEC("-cspec", true, "<compilerSpecID>"),
+		ANALYSIS_STATUS("-analysisStatus", true, "<path to JSON status file>"),
+		CHECKPOINT_DIRECTORY("-analysisCheckpointDirectory", true, "<path to directory>"),
+		CHECKPOINT_INTERVAL("-analysisCheckpointInterval", true, "<minimum seconds between saves>"),
+		RESUME_CHECKPOINT("-resumeAnalysisCheckpoint", true, "<path to saved checkpoint generation>"),
 		ANALYSIS_TIMEOUT_PER_FILE("-analysisTimeoutPerFile", true, "<timeout in seconds>"),
 		KEYSTORE("-keystore", true, "<KeystorePath>"),
 		CONNECT("-connect", false, "[<userID>]"),
@@ -167,6 +172,7 @@ public class AnalyzeHeadless implements GhidraLaunchable {
 		// Determine the desired logging.
 		File logFile = null;
 		File scriptLogFile = null;
+		Path recoverySource = null;
 		for (int argi = optionStartIndex; argi < args.length; argi++) {
 			if (checkArgument(Arg.LOG, args, argi)) {
 				logFile = new File(args[++argi]);
@@ -174,6 +180,15 @@ public class AnalyzeHeadless implements GhidraLaunchable {
 			else if (checkArgument(Arg.SCRIPT_LOG, args, argi)) {
 				scriptLogFile = new File(args[++argi]);
 			}
+			else if (checkArgument(Arg.RESUME_CHECKPOINT, args, argi)) {
+				recoverySource = checkpointPath(Arg.RESUME_CHECKPOINT, args[++argi]);
+			}
+		}
+		if (recoverySource != null) {
+			// Logging may open files before normal parsing initializes Ghidra options.
+			Path canonical = HeadlessAnalysisCheckpoint.resolveGeneration(recoverySource);
+			logFile = resolveRecoveryLog(canonical, logFile);
+			scriptLogFile = resolveRecoveryLog(canonical, scriptLogFile);
 		}
 
 		// Instantiate new headless analyzer and parse options.
@@ -379,6 +394,27 @@ public class AnalyzeHeadless implements GhidraLaunchable {
 			else if (checkArgument(Arg.PASSWORD, args, argi)) {
 				allowPasswordPrompt = true;
 			}
+			else if (checkArgument(Arg.ANALYSIS_STATUS, args, argi)) {
+				options.setAnalysisStatusFile(Path.of(args[++argi]));
+			}
+			else if (checkArgument(Arg.CHECKPOINT_DIRECTORY, args, argi)) {
+				options.analysisCheckpointDirectory = checkpointPath(Arg.CHECKPOINT_DIRECTORY, args[++argi]);
+			}
+			else if (checkArgument(Arg.CHECKPOINT_INTERVAL, args, argi)) {
+				String value = args[++argi];
+				try {
+					options.analysisCheckpointInterval = Integer.parseInt(value);
+					if (options.analysisCheckpointInterval < 0) {
+						throw new NumberFormatException();
+					}
+				}
+				catch (NumberFormatException e) {
+					throw new InvalidInputException("Invalid analysis checkpoint interval: " + value);
+				}
+			}
+			else if (checkArgument(Arg.RESUME_CHECKPOINT, args, argi)) {
+				options.resumeAnalysisCheckpoint = checkpointPath(Arg.RESUME_CHECKPOINT, args[++argi]);
+			}
 			else if (checkArgument(Arg.ANALYSIS_TIMEOUT_PER_FILE, args, argi)) {
 				options.setPerFileAnalysisTimeout(args[++argi]);
 			}
@@ -464,6 +500,8 @@ public class AnalyzeHeadless implements GhidraLaunchable {
 				"Failed to install Ghidra Server authenticator: " + e.getMessage());
 		}
 
+		validateCheckpointOptions(options, ghidraURL, filesToImport);
+
 		// If -process was specified, inputFiles must be null or inputFiles.size must be 0.
 		// Otherwise when not in -process mode, inputFiles can be null or inputFiles.size can be 0,
 		// only if there are scripts to be run.
@@ -491,7 +529,8 @@ public class AnalyzeHeadless implements GhidraLaunchable {
 			}
 		}
 		else {
-			if (filesToImport == null || filesToImport.size() == 0) {
+			if (options.resumeAnalysisCheckpoint == null &&
+				(filesToImport == null || filesToImport.isEmpty())) {
 				if (options.preScripts.isEmpty() && options.postScripts.isEmpty()) {
 					System.err.println("Nothing to do ... must specify -import, -process, or " +
 						"prescript and/or postscript.");
@@ -523,6 +562,61 @@ public class AnalyzeHeadless implements GhidraLaunchable {
 				Msg.warn(HeadlessAnalyzer.class,
 					"-readOnly mode is on: for -process, changes will not be saved.");
 			}
+		}
+	}
+
+	private File resolveRecoveryLog(Path generation, File log) throws IOException {
+		return log == null ? null
+				: HeadlessAnalysisCheckpoint.resolveRecoveryOutput(generation, log.toPath()).toFile();
+	}
+
+	private Path checkpointPath(Arg option, String input) throws InvalidInputException {
+		if (input.isBlank() || isExistingArg(input)) {
+			throw new InvalidInputException(option + " requires a path");
+		}
+		try {
+			return Path.of(input).toAbsolutePath().normalize();
+		}
+		catch (java.nio.file.InvalidPathException e) {
+			throw new InvalidInputException("Invalid path for " + option + ": " + input);
+		}
+	}
+
+	private void validateCheckpointOptions(HeadlessOptions options, URL url, List<File> inputs)
+			throws InvalidInputException {
+		boolean publish = options.analysisCheckpointDirectory != null;
+		Path resume = options.resumeAnalysisCheckpoint;
+		if (options.analysisCheckpointInterval != null && !publish && resume == null) {
+			throw new InvalidInputException("-analysisCheckpointInterval requires " +
+				"-analysisCheckpointDirectory or -resumeAnalysisCheckpoint");
+		}
+		if (!publish && resume == null) {
+			return;
+		}
+		if (url != null || !options.analyze || options.readOnly || options.recursive) {
+			throw new InvalidInputException("Checkpoint options require analysis of a single program " +
+				"in a writable local project");
+		}
+		if (resume != null) {
+			if (!inputs.isEmpty() || options.runScriptsNoImport || options.overwrite ||
+				options.deleteProject || options.mirror || options.commit || options.okToDelete ||
+				!options.preScripts.isEmpty() || options.language != null ||
+				options.compilerSpec != null || options.loaderClass != null ||
+				(options.loaderArgs != null && !options.loaderArgs.isEmpty())) {
+				throw new InvalidInputException("-resumeAnalysisCheckpoint opens its own packed " +
+					"program in a new local project. Remove import, processing, overwrite, loader, " +
+					"language, pre-script, and deletion options.");
+			}
+			return;
+		}
+		if (options.runScriptsNoImport) {
+			String target = options.domainFileNameToProcess;
+			if (target == null || target.indexOf('*') >= 0 || target.indexOf('?') >= 0) {
+				throw new InvalidInputException("Specify one exact -process filename for checkpointing");
+			}
+		}
+		else if (inputs.size() != 1 || !inputs.getFirst().isFile()) {
+			throw new InvalidInputException("Specify one regular -import file for checkpointing");
 		}
 	}
 

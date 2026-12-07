@@ -16,13 +16,15 @@
 package ghidra.app.util.headless;
 
 import java.io.*;
-import java.nio.file.*;
 import java.nio.channels.FileChannel;
-
-import ghidra.app.util.importer.AnalysisProgressMonitor;
+import java.nio.file.*;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.concurrent.TimeUnit;
 
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager.QueueCaptureResult;
+import ghidra.app.util.importer.AnalysisProgressMonitor;
 import ghidra.program.model.listing.Program;
 import ghidra.util.Msg;
 import ghidra.util.exception.CancelledException;
@@ -32,22 +34,59 @@ import ghidra.util.task.TaskMonitor;
 final class HeadlessAnalysisCheckpoint {
 	private final Program program;
 	private final AutoAnalysisManager manager;
-	private final String directory;
+	private final Path directory;
 	private final long interval;
 	private int transactionId;
 	private long next;
 	private Path previous, older;
 
-	HeadlessAnalysisCheckpoint(Program program, AutoAnalysisManager manager, int transactionId) {
+	enum Phase {
+		DISABLED, WAITING_FOR_BOUNDARY, CAPTURING_QUEUE, PACKING_DATABASE, VALIDATING_QUEUE,
+		PUBLISHING, DEFERRED, PUBLISHED, FAILED
+	}
+
+	record Generation(String directory, long publishedAtEpochMillis, long saveDurationMillis) {}
+
+	record Status(Phase phase, String detail, long minimumIntervalSeconds,
+			long lastAttemptAtEpochMillis, Generation lastGeneration) {}
+
+	private volatile Status status;
+
+	Status status() {
+		return status;
+	}
+
+	private void updateStatus(Phase phase, String detail) {
+		status = new Status(phase, detail, status.minimumIntervalSeconds(),
+			status.lastAttemptAtEpochMillis(), status.lastGeneration());
+	}
+
+	void restoredFrom(Path source) {
+		Path generation = source.toAbsolutePath().normalize().getParent();
+		long publishedAt = generation.toFile().lastModified();
+		status = new Status(Phase.WAITING_FOR_BOUNDARY, "Pending queue restored",
+			status.minimumIntervalSeconds(), 0,
+			new Generation(generation.toString(), publishedAt, 0));
+	}
+
+	HeadlessAnalysisCheckpoint(Program program, AutoAnalysisManager manager, int transactionId,
+			Path explicitDirectory, Integer explicitInterval) {
 		this.program = program;
 		this.manager = manager;
 		this.transactionId = transactionId;
-		directory = System.getenv("GHIDRA_CHECKPOINT_SNAPSHOTS");
-		interval = TimeUnit.SECONDS.toNanos(Long.getLong("ghidra.analysis.checkpointSeconds", 300L));
+		String legacy = System.getenv("GHIDRA_CHECKPOINT_SNAPSHOTS");
+		directory = explicitDirectory != null ? explicitDirectory
+				: legacy != null && Boolean.getBoolean("ghidra.analysis.checkpoint")
+						? Path.of(legacy) : null;
+		long intervalSeconds = explicitInterval != null ? explicitInterval
+				: Long.getLong("ghidra.analysis.checkpointSeconds", 300L);
+		interval = TimeUnit.SECONDS.toNanos(intervalSeconds);
+		status = new Status(enabled() ? Phase.WAITING_FOR_BOUNDARY : Phase.DISABLED, null,
+			intervalSeconds, 0, null);
 	}
 
 	boolean enabled() {
-		return directory != null && Boolean.getBoolean("ghidra.analysis.checkpoint");
+		return directory != null;
 	}
 
 	int transactionId() {
@@ -60,31 +99,43 @@ final class HeadlessAnalysisCheckpoint {
 			return;
 		}
 		next = now + Math.min(interval, TimeUnit.SECONDS.toNanos(5));
+		status = new Status(Phase.CAPTURING_QUEUE, null, status.minimumIntervalSeconds(),
+			System.currentTimeMillis(), status.lastGeneration());
 		var transaction = program.getCurrentTransactionInfo();
 		if (transaction == null || transaction.getOpenSubTransactions().size() != 1) {
+			updateStatus(Phase.DEFERRED, "OPEN_TRANSACTION_BOUNDARY");
 			return;
 		}
 		Path temp = null;
 		try {
-			Path root = Files.createDirectories(Path.of(directory));
+			Path root = Files.createDirectories(directory);
 			temp = Files.createTempDirectory(root, ".pending-");
 			Path queue = temp.resolve("queue.gz");
-			if (!manager.writePendingQueue(queue)) {
+			QueueCaptureResult captured = manager.writePendingQueueWithStatus(queue);
+			if (captured != QueueCaptureResult.WRITTEN) {
+				updateStatus(Phase.DEFERRED, captured.name());
 				return;
 			}
 			program.endTransaction(transactionId, true);
 			try {
 				Path packed = temp.resolve("target.bin.gzf");
+				updateStatus(Phase.PACKING_DATABASE, null);
 				Msg.info(this, "Writing packed program and pending analysis queue");
 				try (var progress = new AnalysisProgressMonitor("Writing analysis checkpoint", TaskMonitor.DUMMY)) {
 					program.saveToPackedFile(packed.toFile(), progress);
 				}
 				Path verification = temp.resolve("verification.gz");
-				if (!manager.writePendingQueue(verification) || Files.mismatch(queue, verification) != -1) {
+				updateStatus(Phase.VALIDATING_QUEUE, null);
+				QueueCaptureResult recaptured = manager.writePendingQueueWithStatus(verification);
+				if (recaptured != QueueCaptureResult.WRITTEN ||
+					Files.mismatch(queue, verification) != -1) {
+					updateStatus(Phase.DEFERRED, recaptured == QueueCaptureResult.WRITTEN
+							? "QUEUE_CHANGED_DURING_SAVE" : recaptured.name());
 					Msg.info(this, "Checkpoint deferred because the pending queue changed during save");
 					return;
 				}
 				Files.delete(verification);
+				updateStatus(Phase.PUBLISHING, null);
 				Path dest = root.resolve("checkpoint-" + System.currentTimeMillis() + "-" +
 					java.util.UUID.randomUUID());
 				Path checksums = temp.resolve("sha256");
@@ -96,10 +147,19 @@ final class HeadlessAnalysisCheckpoint {
 				Files.move(temp, dest, StandardCopyOption.ATOMIC_MOVE);
 				temp = null;
 				sync(root, StandardOpenOption.READ);
+				long saveDuration = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - now);
+				status = new Status(Phase.PUBLISHED, null, status.minimumIntervalSeconds(),
+					status.lastAttemptAtEpochMillis(),
+					new Generation(dest.toString(), System.currentTimeMillis(), saveDuration));
 				Msg.info(this, "Published analysis checkpoint %s (%d packed bytes in %.2fs)"
 						.formatted(dest, Files.size(dest.resolve("target.bin.gzf")), (System.nanoTime() - now) * 1e-9));
 				if (older != null) {
-					removeGeneration(older);
+					try {
+						removeGeneration(older);
+					}
+					catch (IOException e) {
+						Msg.warn(this, "Could not remove older checkpoint " + older, e);
+					}
 				}
 				older = previous;
 				previous = dest;
@@ -110,6 +170,7 @@ final class HeadlessAnalysisCheckpoint {
 			}
 		}
 		catch (IOException | CancelledException e) {
+			updateStatus(Phase.FAILED, e.getMessage());
 			if (Boolean.getBoolean("ghidra.analysis.stopOnFailure")) {
 				throw new IllegalStateException("Could not publish analysis checkpoint", e);
 			}
@@ -125,6 +186,90 @@ final class HeadlessAnalysisCheckpoint {
 					Msg.warn(this, "Could not remove incomplete checkpoint " + temp, e);
 				}
 			}
+		}
+	}
+
+	record Source(Path database, Path queue, String databaseDigest, String queueDigest) {
+		void verifyDatabase() throws IOException {
+			verifyDigest(database, databaseDigest);
+		}
+
+		void verifyQueue() throws IOException {
+			verifyDigest(queue, queueDigest);
+		}
+	}
+
+	static Path resolveGeneration(Path generation) throws IOException {
+		if (!Files.isDirectory(generation, LinkOption.NOFOLLOW_LINKS) ||
+			generation.getFileName() == null ||
+			!generation.getFileName().toString().matches("checkpoint-[0-9]+-[0-9a-f-]+")) {
+			throw new IOException("Specify a published checkpoint directory: " + generation);
+		}
+		return generation.toRealPath();
+	}
+
+	/**
+	 * Resolves an output through existing ancestors before checking it against the
+	 * canonical source. Log files may also alias a source member through a hard link.
+	 */
+	static Path resolveRecoveryOutput(Path generation, Path output) throws IOException {
+		if (output == null) {
+			return null;
+		}
+		Path nearest = output.toAbsolutePath();
+		Deque<Path> suffix = new ArrayDeque<>();
+		Path real;
+		while (true) {
+			try {
+				real = nearest.toRealPath();
+				break;
+			}
+			catch (NoSuchFileException e) {
+				if (nearest.getFileName() == null || Files.isSymbolicLink(nearest)) {
+					throw e;
+				}
+				suffix.addFirst(nearest.getFileName());
+				nearest = nearest.getParent();
+			}
+		}
+		for (Path part : suffix) {
+			real = real.resolve(part);
+		}
+		real = real.normalize();
+		if (real.startsWith(generation)) {
+			throw new IOException("Recovery output must be outside the source checkpoint: " + output);
+		}
+		if (Files.isRegularFile(real)) {
+			for (String part : new String[] { "target.bin.gzf", "queue.gz", "sha256" }) {
+				Path input = generation.resolve(part);
+				if (Files.exists(input) && Files.isSameFile(input, real)) {
+					throw new IOException("Recovery output aliases a source checkpoint file: " + output);
+				}
+			}
+		}
+		return real;
+	}
+
+	static Source verify(Path generation) throws IOException {
+		Path canonical = resolveGeneration(generation);
+		Path checksums = canonical.resolve("sha256");
+		if (!Files.isRegularFile(checksums, LinkOption.NOFOLLOW_LINKS) || Files.size(checksums) > 132) {
+			throw new IOException("Invalid checkpoint checksum file: " + checksums);
+		}
+		var hashes = Files.readAllLines(checksums);
+		if (hashes.size() != 2 || hashes.stream().anyMatch(hash -> !hash.matches("[0-9a-f]{64}"))) {
+			throw new IOException("Invalid checkpoint checksum file: " + checksums);
+		}
+		Source source = new Source(canonical.resolve("target.bin.gzf"), canonical.resolve("queue.gz"),
+			hashes.get(0), hashes.get(1));
+		source.verifyDatabase();
+		source.verifyQueue();
+		return source;
+	}
+
+	private static void verifyDigest(Path file, String expected) throws IOException {
+		if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || !sha256(file).equals(expected)) {
+			throw new IOException("Checkpoint checksum mismatch or missing file: " + file);
 		}
 	}
 
