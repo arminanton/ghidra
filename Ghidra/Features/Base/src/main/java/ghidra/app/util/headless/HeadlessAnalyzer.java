@@ -27,6 +27,7 @@ import generic.stl.Pair;
 import generic.util.Path;
 import ghidra.GhidraApplicationLayout;
 import ghidra.GhidraJarApplicationLayout;
+import ghidra.app.plugin.core.analysis.AnalysisRunStatus;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.plugin.core.osgi.BundleHost;
 import ghidra.app.script.*;
@@ -400,6 +401,28 @@ public class HeadlessAnalyzer {
 			return;
 		}
 
+		var recovery = options.resumeAnalysisCheckpoint == null ? null
+				: HeadlessAnalysisCheckpoint.verify(options.resumeAnalysisCheckpoint);
+
+		var location = java.nio.file.Path.of(projectLocation).toAbsolutePath().normalize();
+		if (recovery != null) {
+			var generation = recovery.database().getParent();
+			location = HeadlessAnalysisCheckpoint.resolveRecoveryOutput(generation, location);
+			options.analysisCheckpointDirectory = HeadlessAnalysisCheckpoint.resolveRecoveryOutput(
+				generation, options.analysisCheckpointDirectory);
+			options.analysisStatusFile = HeadlessAnalysisCheckpoint.resolveRecoveryOutput(generation,
+				options.analysisStatusFile);
+		}
+		ProjectLocator locator = new ProjectLocator(location.toString(), projectName);
+		if (recovery != null) {
+			var generation = recovery.database().getParent();
+			HeadlessAnalysisCheckpoint.resolveRecoveryOutput(generation, locator.getProjectDir().toPath());
+			HeadlessAnalysisCheckpoint.resolveRecoveryOutput(generation, locator.getMarkerFile().toPath());
+			if (locator.getProjectDir().exists() || locator.getMarkerFile().exists()) {
+				throw new IOException("Choose a new local project for checkpoint recovery: " + locator);
+			}
+		}
+
 		// If not importing, remove trailing slash so that non-existent folders aren't created
 		if (options.runScriptsNoImport) {
 			if ((rootFolderPath.endsWith("/")) && (rootFolderPath.length() > 1)) {
@@ -408,7 +431,7 @@ public class HeadlessAnalyzer {
 		}
 		else {
 			// If we are importing, need some files to import or at least a script to run!
-			if ((filesToImport == null || filesToImport.size() == 0) &&
+			if (recovery == null && (filesToImport == null || filesToImport.isEmpty()) &&
 				options.preScripts.isEmpty() && options.postScripts.isEmpty()) {
 				Msg.warn(this, "REPORT: Nothing to do ... must specify file(s) for import.");
 				return;
@@ -427,10 +450,6 @@ public class HeadlessAnalyzer {
 			compileScripts();
 
 			Msg.info(HeadlessAnalyzer.class, "HEADLESS: execution starts");
-
-			File dir = new File(projectLocation);
-			String location = dir.toPath().toAbsolutePath().normalize().toString();
-			ProjectLocator locator = new ProjectLocator(location, projectName);
 
 			if (locator.getProjectDir().exists()) {
 				project = openProject(locator);
@@ -455,10 +474,20 @@ public class HeadlessAnalyzer {
 			try {
 
 				if (!checkUpdateOptions()) {
+					if (recovery != null) {
+						throw new IOException("Checkpoint recovery project is not writable");
+					}
 					return; // TODO: Should an exception be thrown?
 				}
 
-				if (options.runScriptsNoImport) {
+				if (recovery != null) {
+					storage.clear();
+					var source = fsService.getLocalFSRL(recovery.database().toFile());
+					if (!processFileWithImport(source, rootFolderPath, recovery)) {
+						throw new IOException("Checkpoint recovery did not produce a saved program");
+					}
+				}
+				else if (options.runScriptsNoImport) {
 					processNoImport(rootFolderPath);
 				}
 				else {
@@ -1006,6 +1035,11 @@ public class HeadlessAnalyzer {
 	 * 			"CONTINUE_THEN_DELETE".
 	 */
 	private boolean analyzeProgram(String fileAbsolutePath, Program program) {
+		return analyzeProgram(fileAbsolutePath, program, null);
+	}
+
+	private boolean analyzeProgram(String fileAbsolutePath, Program program,
+			HeadlessAnalysisCheckpoint.Source recovery) {
 
 		analysisTimedOut = false;
 
@@ -1053,135 +1087,190 @@ public class HeadlessAnalyzer {
 		}
 
 		int txId = program.startTransaction("Analysis");
-		var checkpoints = new HeadlessAnalysisCheckpoint(program, mgr, txId);
+		var checkpointDirectory = options.analysisCheckpointDirectory;
+		if (checkpointDirectory == null && recovery != null) {
+			checkpointDirectory = recovery.database().getParent().getParent();
+		}
+		var checkpoints = new HeadlessAnalysisCheckpoint(program, mgr, txId, checkpointDirectory,
+			options.analysisCheckpointInterval);
 		if (checkpoints.enabled()) {
 			mgr.setCheckpointBoundary(checkpoints::saveIfDue);
 		}
-		try {
-			if (options.analyze) {
-				Msg.info(this, "ANALYZING all memory and code: " + fileAbsolutePath);
-				if (Boolean.getBoolean("ghidra.analysis.trace")) {
-					var memory = program.getMemory();
-					Msg.info(this, "Preflight: language=%s mappedAddresses=%d blocks=%d knownFunctions=%d"
-							.formatted(program.getLanguageID(), memory.getNumAddresses(),
-								memory.getBlocks().length, program.getFunctionManager().getFunctionCount()));
-					for (var block : memory.getBlocks()) {
-						Msg.info(this, "Block %s %s..%s size=%d executable=%s".formatted(
-							block.getName(), block.getStart(), block.getEnd(), block.getSize(),
-							block.isExecute()));
-					}
-				}
-				mgr.initializeOptions();
-
-				// Note: Want to analyze regardless of whether we have already analyzed or not
-				// (user could have changed options).
-				String resume = System.getenv("GHIDRA_CHECKPOINT_RESTORE");
-				if (checkpoints.enabled() && resume != null) {
-					try {
-						mgr.restorePendingQueue(java.nio.file.Path.of(resume));
-						Msg.info(this, "Restored pending analysis queue from " + resume);
-					}
-					catch (IOException e) {
-						throw new UncheckedIOException("Cannot restore pending analysis", e);
-					}
-				}
-				else {
-					mgr.reAnalyzeAll(null);
-				}
-				long analysisStart = System.nanoTime();
-				var timingFile = previousTiming(program);
-
-
-				if (options.perFileTimeout == -1) {
-					mgr.startAnalysis(TaskMonitor.DUMMY); // kick start
-
-					Msg.info(this, "REPORT: Analysis succeeded for file: " + fileAbsolutePath);
-					GhidraProgramUtilities.markProgramAnalyzed(program);
-					recordTiming(timingFile, analysisStart);
-				}
-				else {
-					HeadlessTimedTaskMonitor timerMonitor =
-						new HeadlessTimedTaskMonitor(options.perFileTimeout);
-					mgr.startAnalysis(timerMonitor);
-
-					if (timerMonitor.isCancelled()) {
-						Msg.error(this, "REPORT: Analysis timed out at " + options.perFileTimeout +
-							" seconds. Processing not completed for file: " + fileAbsolutePath);
-
-						// If no further scripts, just return the current program disposition
-						if (options.postScripts.isEmpty()) {
-							mgr.dispose();
-							return !deleteProgram;
+		String legacyResume = options.analysisCheckpointDirectory == null
+				? System.getenv("GHIDRA_CHECKPOINT_RESTORE") : null;
+		var source = recovery != null ? recovery.queue()
+				: legacyResume == null ? null : java.nio.file.Path.of(legacyResume);
+		boolean restoring = checkpoints.enabled() && source != null;
+		boolean completed = false;
+		try (var status = options.analyze && options.analysisStatusFile != null
+				? new HeadlessAnalysisStatus(options.analysisStatusFile, fileAbsolutePath,
+					HeadlessAnalysisStatus.Inventory.of(program), mgr::getRunStatus, checkpoints::status)
+				: null) {
+			try {
+				if (options.analyze) {
+					Msg.info(this, "ANALYZING all memory and code: " + fileAbsolutePath);
+					if (Boolean.getBoolean("ghidra.analysis.trace")) {
+						var memory = program.getMemory();
+						Msg.info(this, "Preflight: language=%s mappedAddresses=%d blocks=%d knownFunctions=%d"
+								.formatted(program.getLanguageID(), memory.getNumAddresses(),
+									memory.getBlocks().length, program.getFunctionManager().getFunctionCount()));
+						for (var block : memory.getBlocks()) {
+							Msg.info(this, "Block %s %s..%s size=%d executable=%s".formatted(
+								block.getName(), block.getStart(), block.getEnd(), block.getSize(),
+								block.isExecute()));
 						}
+					}
+					mgr.initializeOptions();
 
-						analysisTimedOut = true;
+					// Note: Want to analyze regardless of whether we have already analyzed or not
+					// (user could have changed options).
+					if (restoring) {
+						try {
+							if (recovery != null) {
+								recovery.verifyQueue();
+							}
+							mgr.restorePendingQueue(source);
+							checkpoints.restoredFrom(source);
+							Msg.info(this, "Restored pending analysis queue from " + source);
+						}
+						catch (IOException e) {
+							throw new UncheckedIOException("Cannot restore pending analysis", e);
+						}
 					}
 					else {
-						// If timeout didn't already happen at this point, cancel the monitor
-						timerMonitor.cancel();
+						mgr.reAnalyzeAll(null);
+					}
+					long analysisStart = System.nanoTime();
+					var timingFile = previousTiming(program);
 
-						Msg.info(this, "REPORT: Analysis succeeded for file: " + fileAbsolutePath);
+					if (options.perFileTimeout == -1) {
+						mgr.startAnalysis(TaskMonitor.DUMMY); // kick start
+						completed = completedAnalysis(mgr.getRunStatus(), status, restoring, fileAbsolutePath);
+					}
+					else {
+						HeadlessTimedTaskMonitor timerMonitor =
+							new HeadlessTimedTaskMonitor(options.perFileTimeout);
+						mgr.startAnalysis(timerMonitor);
+
+						if (timerMonitor.isCancelled()) {
+							if (status != null) {
+								status.finish(HeadlessAnalysisStatus.Phase.TIMED_OUT);
+							}
+							Msg.error(this, "REPORT: Analysis timed out at " + options.perFileTimeout +
+								" seconds. Processing not completed for file: " + fileAbsolutePath);
+
+							if (restoring) {
+								throw new IllegalStateException("Checkpoint recovery timed out");
+							}
+							analysisTimedOut = !options.postScripts.isEmpty();
+						}
+						else {
+							// If timeout didn't already happen, stop the timer.
+							timerMonitor.cancel();
+							completed = completedAnalysis(mgr.getRunStatus(), status, restoring,
+								fileAbsolutePath);
+						}
+					}
+					if (completed) {
 						GhidraProgramUtilities.markProgramAnalyzed(program);
-					recordTiming(timingFile, analysisStart);
+						recordTiming(timingFile, analysisStart);
 					}
 				}
 			}
-		}
-		finally {
-			mgr.setCheckpointBoundary(null);
-			program.endTransaction(checkpoints.transactionId(), true);
-		}
-
-		if (!options.postScripts.isEmpty()) {
-
-			if (scriptState == null) {
-				scriptState = getInitialProgramState(program);
+			finally {
+				mgr.setCheckpointBoundary(null);
+				program.endTransaction(checkpoints.transactionId(), true);
 			}
 
-			scriptStatus = runScriptsList(options.postScripts, options.postScriptFileMap,
-				scriptState, scriptStatus);
+			if (!options.postScripts.isEmpty()) {
 
-			switch (scriptStatus) {
-				case ABORT_AND_DELETE:
-					abortProcessing = true;
-					deleteProgram = true;
-					break;
-
-				case CONTINUE_THEN_DELETE:
-					abortProcessing = false;
-					deleteProgram = true;
-					break;
-
-				case ABORT:
-					abortProcessing = true;
-					// If deleteProgram is already true, don't change it to false
-					// (basically, leave as-is)
-					break;
-
-				default:
-					// Do nothing, assume want to carry over options from before
-
-			}
-
-			if (abortProcessing) {
-				Msg.info(this, "Processing aborted as a result of post-script.");
-			}
-			else if (options.analyze && !options.postScripts.isEmpty()) {
-				Msg.info(this, "ANALYZING changes made by post scripts: " + fileAbsolutePath);
-				txId = program.startTransaction("Post-Analysis");
-				try {
-					mgr.startAnalysis(TaskMonitor.DUMMY); // kick start
+				if (scriptState == null) {
+					scriptState = getInitialProgramState(program);
 				}
-				finally {
-					program.endTransaction(txId, true);
+
+				scriptStatus = runScriptsList(options.postScripts, options.postScriptFileMap,
+					scriptState, scriptStatus);
+
+				switch (scriptStatus) {
+					case ABORT_AND_DELETE:
+						abortProcessing = true;
+						deleteProgram = true;
+						break;
+
+					case CONTINUE_THEN_DELETE:
+						abortProcessing = false;
+						deleteProgram = true;
+						break;
+
+					case ABORT:
+						abortProcessing = true;
+						// If deleteProgram is already true, don't change it to false
+						// (basically, leave as-is)
+						break;
+
+					default:
+						// Do nothing, assume want to carry over options from before
+
 				}
-				Msg.info(this, "REPORT: Post-analysis succeeded for file: " + fileAbsolutePath);
+
+				if (abortProcessing) {
+					Msg.info(this, "Processing aborted as a result of post-script.");
+				}
+				else if (options.analyze && !options.postScripts.isEmpty()) {
+					Msg.info(this, "ANALYZING changes made by post scripts: " + fileAbsolutePath);
+					txId = program.startTransaction("Post-Analysis");
+					try {
+						mgr.startAnalysis(TaskMonitor.DUMMY); // kick start
+					}
+					finally {
+						program.endTransaction(txId, true);
+					}
+					boolean postCompleted = completedAnalysis(mgr.getRunStatus(),
+						analysisTimedOut ? null : status, restoring, fileAbsolutePath);
+					if (postCompleted) {
+						Msg.info(this, "REPORT: Post-analysis succeeded for file: " + fileAbsolutePath);
+					}
+					else if (completed) {
+						GhidraProgramUtilities.resetAnalysisFlags(program);
+					}
+					completed &= postCompleted;
+				}
+
 			}
 
+			if (completed) {
+				Msg.info(this, "REPORT: Analysis succeeded for file: " + fileAbsolutePath);
+				if (status != null) {
+					status.finish(HeadlessAnalysisStatus.Phase.DRAINED);
+				}
+			}
 		}
 
 		mgr.dispose();
 		return !deleteProgram;
+	}
+
+	static boolean completedAnalysis(AnalysisRunStatus run, HeadlessAnalysisStatus status,
+			boolean restoring, String fileAbsolutePath) {
+		if (run.checkpointInvalidReason() != null) {
+			if (status != null) {
+				status.finish(HeadlessAnalysisStatus.Phase.INTERRUPTED);
+			}
+			String message = "Analysis incomplete after cancelled work (" +
+				run.checkpointInvalidReason() + ") for file: " + fileAbsolutePath;
+			Msg.error(HeadlessAnalyzer.class, "REPORT: " + message);
+			if (restoring) {
+				throw new IllegalStateException(message);
+			}
+			return false;
+		}
+		if (restoring && run.workloads().stream().anyMatch(w -> w.failed() != 0)) {
+			if (status != null) {
+				status.finish(HeadlessAnalysisStatus.Phase.INTERRUPTED);
+			}
+			throw new IllegalStateException("Analyzer failed while draining the restored queue");
+		}
+		return true;
 	}
 
 	// The user selects the history directory for this build. REA may supply a temporary user.home.
@@ -1660,7 +1749,11 @@ public class HeadlessAnalyzer {
 	}
 
 	private boolean processFileWithImport(FSRL fsrl, String folderPath) {
+		return processFileWithImport(fsrl, folderPath, null);
+	}
 
+	private boolean processFileWithImport(FSRL fsrl, String folderPath,
+			HeadlessAnalysisCheckpoint.Source recovery) {
 		Msg.info(this, "IMPORTING: " + fsrl);
 
 		// Perform the load.
@@ -1678,11 +1771,17 @@ public class HeadlessAnalyzer {
 					.mirror(options.mirror)
 					.language(options.language)
 					.compiler(options.compilerSpec)
-					.loaders(options.loaderClass)
+					.loaders(recovery == null ? options.loaderClass : GzfLoader.class)
 					.loaderArgs(options.loaderArgs)
 					.loadAll();
 			}
 
+			if (recovery != null) {
+				recovery.verifyDatabase();
+				if (loadResults.size() != 1) {
+					throw new IOException("Expected one program in the packed checkpoint");
+				}
+			}
 			Msg.info(this, "IMPORTING: Loaded " + (loadResults.size() - 1) + " additional files");
 
 			// Make sure we are allowed to save ALL domain objects to the project.
@@ -1710,13 +1809,19 @@ public class HeadlessAnalyzer {
 
 					// Analyze the primary program, and determine if we should save.
 					// TODO: Analyze non-primary programs (GP-2965).
-					doSave = analyzeProgram(fsrl.toString(), primaryProgram) && doSave;
+					doSave = analyzeProgram(fsrl.toString(), primaryProgram, recovery) && doSave;
+				}
+				else if (recovery != null) {
+					throw new IOException("Checkpoint does not contain a program database");
 				}
 			}
 			finally {
 				primaryDomainObject.release(this);
 			}
 
+			if (recovery != null && !doSave) {
+				throw new IOException("Recovery did not produce an analyzable program for saving");
+			}
 			// The act of marking the program as temporary by a script will signal
 			// us to discard any changes
 			if (!doSave) {
@@ -1743,10 +1848,16 @@ public class HeadlessAnalyzer {
 							domainFile));
 					}
 					catch (IOException e) {
+						if (recovery != null) {
+							throw e;
+						}
 						Msg.info(this, "REPORT: Save failed for: " + loaded);
 					}
 				}
 				else {
+					if (recovery != null) {
+						throw new IOException("A script marked the recovered program for discard");
+					}
 					if (options.readOnly) {
 						Msg.info(this,
 							"REPORT: Discarded file import due to readOnly option: " + loaded);

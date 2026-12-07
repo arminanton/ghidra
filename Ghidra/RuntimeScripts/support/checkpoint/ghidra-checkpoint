@@ -49,6 +49,21 @@ def status(root):
     generations = sorted(root.glob("*-snapshots/checkpoint-*"), key=lambda p: p.name)
     if generations:
         counts["latest_queue_checkpoint"] = str(generations[-1])
+    reports = sorted(
+        (*root.glob("analysis-*.status.json"), *root.glob("queue-resume-*.status.json")),
+        key=lambda p: p.name.rsplit("-", 1)[-1],
+    )
+    if reports:
+        try:
+            report = json.loads(reports[-1].read_text())
+            counts["analysis_status"] = report
+            age_ms = max(0, time.time_ns() // 1_000_000 - report["sampleAtEpochMillis"])
+            counts["analysis_status_age_millis"] = age_ms
+            counts["analysis_status_live"] = (
+                counts["running"] and report["phase"] == "ANALYZING" and age_ms <= 5_000
+            )
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            counts["analysis_status_error"] = str(error)
     journals = sorted(root.glob("analysis-*-work"))
     if journals:
         latest = journals[-1]
@@ -112,6 +127,7 @@ def run():
     with zipfile.ZipFile(base_jar) as base:
         if "ghidra/app/util/headless/HeadlessAnalysisCheckpoint.class" not in base.namelist():
             parser.error("this installation lacks the Ghidra checkpoint engine")
+        has_analysis_status = "ghidra/app/util/headless/HeadlessAnalysisStatus.class" in base.namelist()
     env = dict(os.environ)
     for key in ("GHIDRA_CHECKPOINT_JOURNAL", "GHIDRA_CHECKPOINT_SNAPSHOTS", "GHIDRA_CHECKPOINT_RESTORE"):
         env.pop(key, None)
@@ -154,6 +170,8 @@ def run():
             if stage in ("analysis", "queue-resume"):
                 worker_env["GHIDRA_CHECKPOINT_SNAPSHOTS"] = str(root / (log.stem + "-snapshots"))
                 worker_env["JAVA_TOOL_OPTIONS"] += f" -Dghidra.analysis.checkpointSeconds={args.checkpoint_seconds}"
+                if has_analysis_status:
+                    argv = [*argv, "-analysisStatus", log.with_suffix(".status.json")]
             if restore:
                 worker_env["GHIDRA_CHECKPOINT_RESTORE"] = str(restore)
             seen = set()
