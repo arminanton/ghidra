@@ -18,31 +18,78 @@ package ghidra.app.plugin.core.analysis;
 import ghidra.app.util.importer.AnalysisProgressMonitor;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.cmd.BackgroundCommand;
+import ghidra.program.model.address.*;
 import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
 public class AnalysisTask extends BackgroundCommand<Program> {
 
-	AnalysisScheduler scheduler;
-	private MessageLog log;
+	final AnalysisScheduler scheduler;
+	private final MessageLog log;
+	final CallbackInput resumedInput;
+	boolean cancelled;
+	AddressSet activeAdded;
+	private AddressSet requestedRemainder;
+	CallbackInput nextInput;
+	volatile InputSize input;
+	volatile boolean discardPending;
+
+	record InputSize(long added, long removed) {
+	}
+
+	record CallbackInput(AddressSet added, AddressSet removed, boolean resultSoFar) {
+	}
+
+	boolean requestRemainder(AddressSetView untouched) {
+		if (activeAdded == null || requestedRemainder != null) {
+			return false;
+		}
+		var requested = new AddressSet(untouched);
+		// Require a strict subset. A continuation cannot repeat all of its input
+		// or claim work from a later notification.
+		if (requested.isEmpty() || !activeAdded.contains(requested) ||
+			requested.contains(activeAdded)) {
+			return false;
+		}
+		requestedRemainder = requested;
+		return true;
+	}
+
+	boolean hasRequestedRemainder() {
+		return requestedRemainder != null;
+	}
+
+	void prepareContinuation(AddressSet removeInput, boolean resultSoFar) {
+		nextInput = new CallbackInput(requestedRemainder, removeInput, resultSoFar);
+	}
 
 	public AnalysisTask(AnalysisScheduler scheduler, MessageLog log) {
+		this(scheduler, log, null);
+	}
+
+	AnalysisTask(AnalysisScheduler scheduler, MessageLog log, CallbackInput resumedInput) {
 		super(scheduler.getName(), true, true, false);
 		this.scheduler = scheduler;
 		this.log = log;
+		this.resumedInput = resumedInput;
 	}
 
 	@Override
 	public boolean applyTo(Program program, TaskMonitor monitor) {
 		try {
 			if (!Boolean.getBoolean("ghidra.analysis.trace")) {
-				return scheduler.runAnalyzer(program, monitor, log);
+				return scheduler.runAnalyzer(program, monitor, log, this);
 			}
 			long start = System.nanoTime();
 			ghidra.util.Msg.info(this, "Starting " + scheduler.getName() + " on " + program.getName());
-			try (var phase = new AnalysisProgressMonitor(scheduler.getName(), monitor)) {
-				return scheduler.runAnalyzer(program, phase, log);
+			try {
+				if (monitor instanceof AnalysisProgressMonitor) {
+					return scheduler.runAnalyzer(program, monitor, log, this);
+				}
+				try (var phase = new AnalysisProgressMonitor(scheduler.getName(), monitor)) {
+					return scheduler.runAnalyzer(program, phase, log, this);
+				}
 			}
 			finally {
 				ghidra.util.Msg.info(this, "Leaving %s after %.3fs".formatted(
@@ -50,6 +97,7 @@ public class AnalysisTask extends BackgroundCommand<Program> {
 			}
 		}
 		catch (CancelledException e) {
+			cancelled = true;
 			return false;
 		}
 	}
@@ -57,7 +105,7 @@ public class AnalysisTask extends BackgroundCommand<Program> {
 	@Override
 	public void dispose() {
 		super.dispose();
-		scheduler.runCanceled();
+		discardPending = true;
 	}
 
 }

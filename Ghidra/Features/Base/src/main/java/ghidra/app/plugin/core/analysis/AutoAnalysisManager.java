@@ -18,7 +18,9 @@ package ghidra.app.plugin.core.analysis;
 import static ghidra.framework.model.DomainObjectEvent.*;
 import static ghidra.program.util.ProgramEvent.*;
 
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.file.*;
 import java.util.*;
 import java.util.Stack;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -135,39 +137,149 @@ public class AutoAnalysisManager {
 	private long callbacksReturnedTrue, callbacksReturnedFalse, callbacksThrew;
 	private long lastQueueReport;
 	private boolean queueWasRestored;
-	private Runnable checkpointBoundary;
+
+	// Accountability counters cover this manager's lifetime. The legacy queue/checkpoint counters
+	// above preserve their existing per-run and restored semantics.
+	private static final int GENERIC_WORKLOAD_LIMIT = 64;
+	private static final WorkloadKey OTHER_COMMANDS =
+		new WorkloadKey("Other analysis commands (multiple priorities)", -1, null);
+	private final Map<WorkloadKey, WorkloadCounters> workloads = new HashMap<>();
+	private int genericWorkloads;
+	private long restoredReturnedTrue;
+	private long restoredReturnedFalse;
+	private volatile AnalysisWorkInventory initialInventory;
+	private volatile AnalysisWorkInventory currentInventory;
+	private long lastInventorySampleNanos;
+	private volatile Runnable checkpointBoundary;
+	private QueuedContinuation continuation;
+	// A later dispatch can drain other work, but cannot recover inputs discarded from this database.
+	private QueueCaptureResult checkpointInvalidReason;
+	private long cancelledWork;
+
+	private record QueuedContinuation(AnalysisTask task, int priority) {
+		AnalysisQueueSnapshot.Continuation snapshot() {
+			var input = task.resumedInput;
+			return new AnalysisQueueSnapshot.Continuation(task.scheduler.checkpointKey, priority,
+				input.added(), input.removed(), input.resultSoFar());
+		}
+	}
 
 	public void setCheckpointBoundary(Runnable callback) {
 		checkpointBoundary = callback;
 	}
 
-	public boolean writePendingQueue(java.nio.file.Path destination) throws java.io.IOException {
-		program.flushPrivateEventQueue(eventQueueID);
-		List<BackgroundCommand<Program>> pending;
-		synchronized (this) {
-			if (!listeners.isEmpty() || !yieldedTasks.isEmpty() || callbacksThrew != 0) {
-				return false;
-			}
-			pending = queue.snapshotInPriorityOrder();
-		}
-		return AnalysisQueueSnapshot.write(destination, program, pending, checkpointSchedulers(),
-			protectedLocations, callbacksReturnedTrue, callbacksReturnedFalse);
+	/** Returns whether the analysis runner has configured native checkpoint boundaries. */
+	public boolean hasCheckpointBoundary() {
+		return checkpointBoundary != null;
 	}
 
-	public void restorePendingQueue(java.nio.file.Path source) throws java.io.IOException {
+	/** Returns whether cancelled work left this program without a complete pending queue. */
+	public synchronized boolean hasCancelledAnalysisWork() {
+		return checkpointInvalidReason != null;
+	}
+
+	/** Outcome of capturing the pending queue at an analysis boundary. */
+	public enum QueueCaptureResult {
+		WRITTEN, EMPTY, LISTENERS_PRESENT, CALLBACK_ACTIVE, CALLBACK_SUSPENDED, CALLBACK_FAILED,
+		CALLBACK_CANCELLED, QUEUED_WORK_CANCELLED, UNSUPPORTED_COMMAND, ANALYZER_STATE_UNAVAILABLE
+	}
+
+	public boolean writePendingQueue(Path destination) throws IOException {
+		return writePendingQueueWithStatus(destination) == QueueCaptureResult.WRITTEN;
+	}
+
+	/**
+	 * Attempt capture and explain a deferred checkpoint without changing restore eligibility.
+	 * @param destination queue snapshot file
+	 * @return capture outcome
+	 * @throws java.io.IOException if the queue could not be written
+	 */
+	public QueueCaptureResult writePendingQueueWithStatus(Path destination) throws IOException {
+		Program current = program;
+		if (current == null) {
+			throw new IOException("Analysis program is closed");
+		}
+		current.flushPrivateEventQueue(eventQueueID);
+		List<BackgroundCommand<Program>> pending;
+		AnalysisQueueSnapshot.Continuation resume;
+		synchronized (this) {
+			if (checkpointInvalidReason != null) {
+				return checkpointInvalidReason;
+			}
+			if (callbacksThrew != 0) {
+				return QueueCaptureResult.CALLBACK_FAILED;
+			}
+			if (!yieldedTasks.isEmpty()) {
+				return QueueCaptureResult.CALLBACK_SUSPENDED;
+			}
+			if (activeTask != null && !activeTask.finished) {
+				return QueueCaptureResult.CALLBACK_ACTIVE;
+			}
+			if (!listeners.isEmpty()) {
+				return QueueCaptureResult.LISTENERS_PRESENT;
+			}
+			pending = queue.snapshotInPriorityOrder();
+			resume = continuation == null ? null : continuation.snapshot();
+		}
+		// Capture outside the manager lock because analyzer-specific state may take time.
+		// Expose the queue file only when cancellation has not invalidated the captured inputs.
+		Path temp = Files.createTempFile(destination.toAbsolutePath().getParent(),
+			".pending-queue-", ".gz");
+		try {
+			var result = AnalysisQueueSnapshot.writeWithStatus(temp, current, pending,
+				checkpointSchedulers(), protectedLocations, callbacksReturnedTrue, callbacksReturnedFalse,
+				resume);
+			synchronized (this) {
+				if (checkpointInvalidReason != null) {
+					return checkpointInvalidReason;
+				}
+				if (result == QueueCaptureResult.WRITTEN) {
+					Files.move(temp, destination, StandardCopyOption.ATOMIC_MOVE,
+						StandardCopyOption.REPLACE_EXISTING);
+				}
+			}
+			return result;
+		}
+		finally {
+			Files.deleteIfExists(temp);
+		}
+	}
+
+	public void restorePendingQueue(Path source) throws IOException {
 		program.flushPrivateEventQueue(eventQueueID);
-		if (!queue.isEmpty()) {
-			throw new java.io.IOException("Cannot restore over scheduled analysis work");
+		synchronized (this) {
+			if (checkpointInvalidReason != null) {
+				throw new IOException("Cancelled work left this database incomplete. Restore the " +
+					"packed checkpoint database before restoring its queue.");
+			}
+			if (analysisThread != null || continuation != null || !queue.isEmpty()) {
+				throw new IOException("Cannot restore over scheduled analysis work");
+			}
 		}
 		var schedulers = checkpointSchedulers();
 		var restored = AnalysisQueueSnapshot.restore(source, program, schedulers);
 		protectedLocations = restored.protectedLocations();
 		callbacksReturnedTrue = restored.returnedTrue();
 		callbacksReturnedFalse = restored.returnedFalse();
+		synchronized (this) {
+			restoredReturnedTrue = restored.returnedTrue();
+			restoredReturnedFalse = restored.returnedFalse();
+			if (restored.continuation() != null) {
+				var resume = restored.continuation();
+				var input = new AnalysisTask.CallbackInput(resume.added(), resume.removed(),
+					resume.resultSoFar());
+				var task = new AnalysisTask(schedulers.get(resume.schedulerKey()), log, input);
+				installContinuation(task, resume.priority(), "Restored interrupted callback");
+			}
+		}
 		queueWasRestored = true;
 		Msg.info(this, "Restored private state for %d analyzer(s). %d analyzer(s) supply no private-state recovery contract."
-				.formatted(restored.participatingAnalyzers(),
+				.formatted(restored.participatingAnalyzers() - restored.reconstructedAnalyzers(),
 					schedulers.size() - restored.participatingAnalyzers()));
+		if (restored.reconstructedAnalyzers() != 0) {
+			Msg.info(this, "Reconstructed private state from the database for %d analyzer(s)."
+					.formatted(restored.reconstructedAnalyzers()));
+		}
 	}
 
 	private Map<String, AnalysisScheduler> checkpointSchedulers() {
@@ -568,7 +680,7 @@ public class AutoAnalysisManager {
 			program.flushPrivateEventQueue(eventQueueID);
 
 			synchronized (this) {
-				if (analysisThread == null && queue.isEmpty()) {
+				if (analysisThread == null && continuation == null && queue.isEmpty()) {
 					return; // nothing new scheduled and analysis not active
 				}
 			}
@@ -702,8 +814,182 @@ public class AutoAnalysisManager {
 		}
 	}
 
+	/**
+	 * Requests that an analyzer return at a durable boundary and resume its current added input
+	 * before any queued callback. The request must come from the root analyzer on the analysis
+	 * thread, after parallel work has drained. The analyzer must finish recording its checkpoint
+	 * state and return immediately. Ghidra admits the continuation only after that return.
+	 *
+	 * @param analyzer the analyzer currently executing on the analysis thread
+	 * @param untouched a strict, nonempty subset of the added callback's input
+	 * @return true if the request was accepted, or false if the callback should continue in place
+	 */
+	public boolean requestAnalyzerContinuation(Analyzer analyzer, AddressSetView untouched) {
+		AnalysisTask task;
+		synchronized (this) {
+			if (Thread.currentThread() != analysisThread || !hasCheckpointBoundary() ||
+				!yieldedTasks.isEmpty() || activeTask == null || activeTask.finished ||
+				!(activeTask.task instanceof AnalysisTask current) ||
+				current.scheduler.getAnalyzer() != analyzer ||
+				!(analyzer instanceof AnalyzerCheckpointState)) {
+				return false;
+			}
+			task = current;
+		}
+		return task.requestRemainder(untouched);
+	}
+
+	private void installContinuation(AnalysisTask task, int priority, String context) {
+		if (continuation != null) {
+			throw new AssertException("Cannot replace an interrupted analysis callback");
+		}
+		continuation = new QueuedContinuation(task, priority);
+		recordEnqueued(task, priority, context);
+	}
+
+	private record WorkloadKey(String name, int priority, AnalysisScheduler scheduler) {
+		static WorkloadKey of(BackgroundCommand<Program> task, int priority) {
+			return new WorkloadKey(task.getName(), priority,
+				task instanceof AnalysisTask analysisTask ? analysisTask.scheduler : null);
+		}
+	}
+
+	private WorkloadKey workloadKey(BackgroundCommand<Program> task, int priority, boolean add) {
+		WorkloadKey key = WorkloadKey.of(task, priority);
+		if (key.scheduler() != null || workloads.containsKey(key)) {
+			return key;
+		}
+		if (add && genericWorkloads < GENERIC_WORKLOAD_LIMIT) {
+			genericWorkloads++;
+			return key;
+		}
+		return OTHER_COMMANDS;
+	}
+
+	private enum WorkOutcome {
+		RETURNED_TRUE, RETURNED_FALSE, FAILED, CANCELLED
+	}
+
+	private static class WorkloadCounters {
+		int queued;
+		long scheduled;
+		long returnedTrue;
+		long returnedFalse;
+		long failed;
+		long cancelled;
+		long elapsedNanos;
+		long completedInputAddresses;
+		long completedAddressCallbacks;
+		long completedAddressElapsedNanos;
+		String lastEnqueueContext;
+		long continuations;
+
+		void finish(WorkOutcome outcome, long nanos) {
+			switch (outcome) {
+				case RETURNED_TRUE -> returnedTrue++;
+				case RETURNED_FALSE -> returnedFalse++;
+				case FAILED -> failed++;
+				case CANCELLED -> cancelled++;
+			}
+			elapsedNanos += nanos;
+		}
+
+		AnalysisRunStatus.Workload snapshot(WorkloadKey key, QueuedContinuation resume) {
+			var addresses = key.scheduler() == null ? null : key.scheduler().getAddressWork();
+			long added = addresses == null ? -1 : addresses.added();
+			long removed = addresses == null ? -1 : addresses.removed();
+			if (resume != null && resume.task().scheduler == key.scheduler() &&
+				resume.priority() == key.priority()) {
+				var input = resume.task().resumedInput;
+				added = sumPending(added, input.added().getNumAddresses());
+				removed = sumPending(removed, input.removed().getNumAddresses());
+			}
+			return new AnalysisRunStatus.Workload(key.name(), key.priority(), queued, scheduled,
+				returnedTrue, returnedFalse, failed, cancelled, elapsedNanos, added, removed,
+				addresses == null ? 0 : addresses.discoveredAdded(),
+				addresses == null ? 0 : addresses.discoveredRemoved(), completedInputAddresses,
+				completedAddressCallbacks, completedAddressElapsedNanos, lastEnqueueContext,
+				continuations);
+		}
+	}
+
+	private static long sumPending(long ordinary, long resumed) {
+		return ordinary < 0 || resumed < 0 ? -1 :
+			AnalysisScheduler.addAddressCounts(ordinary, resumed);
+	}
+
+	/**
+	 * Samples current analysis work without requiring trace logging.
+	 * @return current work and outcomes observed during this manager's lifetime
+	 */
+	public AnalysisRunStatus getRunStatus() {
+		boolean running;
+		int queued;
+		int suspended;
+		String pendingContinuation;
+		QueueCaptureResult invalidReason;
+		List<AnalysisRunStatus.Workload> rows = new ArrayList<>();
+		long previousTrue;
+		long previousFalse;
+		String name = null;
+		int priority = 0;
+		long elapsed = 0;
+		long inputAdded = -1;
+		long inputRemoved = -1;
+		AnalysisProgressMonitor phase = null;
+		synchronized (this) {
+			running = analysisThread != null || backgroundAnalysisPending;
+			queued = queue.size() + (continuation == null ? 0 : 1);
+			pendingContinuation = continuation == null ? null : continuation.task().getName();
+			invalidReason = checkpointInvalidReason;
+			suspended = yieldedTasks.size();
+			workloads.forEach((key, work) -> rows.add(work.snapshot(key, continuation)));
+			previousTrue = restoredReturnedTrue;
+			previousFalse = restoredReturnedFalse;
+			if (activeTask != null && !activeTask.finished) {
+				name = activeTask.taskName;
+				priority = activeTask.scheduledPriority;
+				elapsed = activeTask.elapsedNanos();
+				phase = activeTask.phase;
+				if (activeTask.task instanceof AnalysisTask analyzerTask && analyzerTask.input != null) {
+					var input = analyzerTask.input;
+					inputAdded = input.added();
+					inputRemoved = input.removed();
+				}
+			}
+		}
+		// A monitor may delegate to a client. Sample it without holding the scheduler lock.
+		var active = name == null ? null : new AnalysisRunStatus.ActiveTask(name, priority, elapsed,
+			phase == null ? null : phase.getPhaseStatus(), inputAdded, inputRemoved);
+		rows.sort(Comparator.comparingInt(AnalysisRunStatus.Workload::priority)
+				.thenComparing(AnalysisRunStatus.Workload::name));
+		return new AnalysisRunStatus(running, queued, suspended, active, rows, previousTrue,
+			previousFalse, initialInventory, currentInventory, pendingContinuation, invalidReason);
+	}
+
+	private void sampleInventory(Program analyzedProgram, boolean force) {
+		long now = System.nanoTime();
+		if (!force && lastInventorySampleNanos != 0 && now - lastInventorySampleNanos < 2_000_000_000L) {
+			return;
+		}
+		lastInventorySampleNanos = now;
+		try {
+			AnalysisWorkInventory inventory = AnalysisWorkInventory.capture(analyzedProgram);
+			if (inventory == null) {
+				return;
+			}
+			if (initialInventory == null) {
+				initialInventory = inventory;
+			}
+			currentInventory = inventory;
+		}
+		catch (RuntimeException e) {
+			Msg.debug(this, "Analysis work inventory unavailable: " + e);
+		}
+	}
+
 	private synchronized void reportQueueProgress() {
-		int waiting = queue.size(), suspended = yieldedTasks.size();
+		int waiting = queue.size() + (continuation == null ? 0 : 1), suspended = yieldedTasks.size();
 		long ended = callbacksReturnedTrue + callbacksReturnedFalse + callbacksThrew;
 		long known = ended + waiting + suspended;
 		long now = System.nanoTime();
@@ -718,39 +1004,39 @@ public class AutoAnalysisManager {
 	private class AnalysisTaskWrapper {
 
 		private final BackgroundCommand<Program> task;
-		Integer taskPriority;
+		volatile Integer taskPriority;
+		private final String taskName;
+		private final int scheduledPriority;
+		private final WorkloadCounters counters;
 
 		private long timeAccumulator;
-		private long startTime;
-		private MessageLog messageLog;
+		private volatile long startTime;
+		private final MessageLog messageLog;
+		private volatile AnalysisProgressMonitor phase;
+		private boolean finished;
 
 		AnalysisTaskWrapper(BackgroundCommand<Program> task, int taskPriority,
 				MessageLog messageLog) {
 			this.task = task;
 			this.taskPriority = taskPriority;
 			this.messageLog = messageLog;
+			taskName = task.getName();
+			scheduledPriority = taskPriority;
+			counters = workloads.get(workloadKey(task, taskPriority, false));
+			counters.queued--;
 		}
 
 		void run(Program p, TaskMonitor monitor) {
-			startTime = System.currentTimeMillis();
+			startTime = System.nanoTime();
 			boolean traceProgress = Boolean.getBoolean("ghidra.analysis.trace");
 			boolean traceQueue = traceProgress || checkpointBoundary != null;
+			WorkOutcome outcome = WorkOutcome.FAILED;
 			try {
 				boolean returned = applyWithProgress(p, monitor, traceProgress);
-				if (traceQueue) {
-					if (returned) {
-						callbacksReturnedTrue++;
-					}
-					else {
-						callbacksReturnedFalse++;
-					}
-				}
+				outcome = outcome(returned, monitor);
 			}
 			catch (RuntimeException th) {
-				if (traceQueue) {
-					callbacksThrew++;
-				}
-				if (Boolean.getBoolean("ghidra.analysis.checkpoint")) {
+				if (hasCheckpointBoundary() || Boolean.getBoolean("ghidra.analysis.checkpoint")) {
 					Msg.error(this, "CHECKPOINT_ANALYZER_FAILURE task=" + task.getName(), th);
 				}
 				if (debugOn || Boolean.getBoolean("ghidra.analysis.stopOnFailure")) {
@@ -760,11 +1046,48 @@ public class AutoAnalysisManager {
 					messageLog.appendException(th);
 				}
 			}
-			long timeDiff = timeAccumulator + (System.currentTimeMillis() - startTime);
-			totalTaskTime += timeDiff;
-			addToTaskTime(task.getName(), timeDiff);
-			startTime = 0;
-			timeAccumulator = 0;
+			finally {
+				long nanos;
+				synchronized (AutoAnalysisManager.this) {
+					nanos = elapsedNanos();
+					counters.finish(outcome, nanos);
+					if (outcome == WorkOutcome.CANCELLED) {
+						recordCancelledWork(QueueCaptureResult.CALLBACK_CANCELLED);
+					}
+					else if (traceQueue) {
+						switch (outcome) {
+							case RETURNED_TRUE -> callbacksReturnedTrue++;
+							case RETURNED_FALSE -> callbacksReturnedFalse++;
+							case FAILED -> callbacksThrew++;
+							default -> throw new AssertException("Unexpected callback outcome");
+						}
+					}
+					boolean returned = outcome == WorkOutcome.RETURNED_TRUE ||
+						outcome == WorkOutcome.RETURNED_FALSE;
+					if (returned && task instanceof AnalysisTask analyzerTask) {
+						if (analyzerTask.nextInput != null && program == p) {
+							var resumed = new AnalysisTask(analyzerTask.scheduler, log,
+								analyzerTask.nextInput);
+							installContinuation(resumed, scheduledPriority, "Resumes active callback");
+							counters.continuations++;
+						}
+						else if (analyzerTask.input != null) {
+							var input = analyzerTask.input;
+							if (input.added() >= 0 && input.removed() >= 0) {
+								long addresses = AnalysisScheduler.addAddressCounts(input.added(), input.removed());
+								counters.completedInputAddresses =
+									AnalysisScheduler.addAddressCounts(counters.completedInputAddresses, addresses);
+								counters.completedAddressCallbacks++;
+								counters.completedAddressElapsedNanos += nanos;
+							}
+						}
+					}
+					finished = true;
+				}
+				long timeDiff = nanos / 1_000_000;
+				totalTaskTime += timeDiff;
+				addToTaskTime(task.getName(), timeDiff);
+			}
 
 			p.flushPrivateEventQueue(eventQueueID);
 			if (traceQueue) {
@@ -772,26 +1095,54 @@ public class AutoAnalysisManager {
 			}
 		}
 
-		private boolean applyWithProgress(Program p, TaskMonitor monitor, boolean traceProgress) {
-			if (!traceProgress || task instanceof AnalysisTask) {
-				return task.applyTo(p, monitor);
+		void cancelBeforeStart() {
+			counters.finish(WorkOutcome.CANCELLED, 0);
+			recordCancelledWork(QueueCaptureResult.CALLBACK_CANCELLED);
+			task.dispose();
+			finished = true;
+		}
+
+		private WorkOutcome outcome(boolean returned, TaskMonitor monitor) {
+			if (task instanceof AnalysisWorkerCommand worker) {
+				if (worker.workerCancelled || worker.commandKilled) {
+					return WorkOutcome.CANCELLED;
+				}
+				if (worker.exception != null) {
+					return WorkOutcome.FAILED;
+				}
+				returned = worker.returnValue;
 			}
+			if (monitor.isCancelled() ||
+				(task instanceof AnalysisTask analysisTask &&
+					(analysisTask.cancelled || analysisTask.discardPending))) {
+				return WorkOutcome.CANCELLED;
+			}
+			return returned ? WorkOutcome.RETURNED_TRUE : WorkOutcome.RETURNED_FALSE;
+		}
+
+		private boolean applyWithProgress(Program p, TaskMonitor monitor, boolean traceProgress) {
 			if (task instanceof AnalysisWorkerCommand worker) {
 				// The worker uses the original monitor identity for cancellation ownership.
-				return worker.applyTo(p, monitor, true);
+				return worker.applyTo(p, monitor, traceProgress, progress -> phase = progress);
 			}
-			try (var progress = new AnalysisProgressMonitor(task.getName(), monitor)) {
+			try (var progress = new AnalysisProgressMonitor(task.getName(), monitor, traceProgress)) {
+				phase = progress;
 				return task.applyTo(p, progress);
 			}
 		}
 
+		long elapsedNanos() {
+			long started = startTime;
+			return timeAccumulator + (started == 0 ? 0 : System.nanoTime() - started);
+		}
+
 		void pauseTimer() {
-			timeAccumulator += (System.currentTimeMillis() - startTime);
+			timeAccumulator = elapsedNanos();
 			startTime = 0;
 		}
 
 		void resumeTimer() {
-			startTime = System.currentTimeMillis();
+			startTime = System.nanoTime();
 		}
 
 	}
@@ -817,6 +1168,7 @@ public class AutoAnalysisManager {
 
 		program.flushPrivateEventQueue(eventQueueID);
 
+		long cancellationBaseline;
 		synchronized (this) {
 			try {
 				/**
@@ -830,7 +1182,13 @@ public class AutoAnalysisManager {
 					if (activeTask == null) {
 						throw new AssertException("Expected active analysis task");
 					}
+					if (continuation != null ||
+						(activeTask.task instanceof AnalysisTask analyzerTask &&
+							analyzerTask.hasRequestedRemainder())) {
+						return;
+					}
 				}
+				cancellationBaseline = cancelledWork;
 				AnalysisTaskWrapper task = getNextTask(limitPriority, monitor);
 				if (task == null) {
 					return;
@@ -844,6 +1202,9 @@ public class AutoAnalysisManager {
 					analysisThread = Thread.currentThread();
 				}
 				if (yield) {
+					if (monitor == activeTask.phase && activeTask.phase != null) {
+						monitor = activeTask.phase.getWrappedMonitor();
+					}
 					activeTask.pauseTimer();
 					yieldedTasks.push(activeTask);
 				}
@@ -862,13 +1223,20 @@ public class AutoAnalysisManager {
 				Program p = program; // program may get cleared by domain object change event
 				if (p == null || p.hasTerminatedTransaction()) {
 					monitor.cancel();
-					cancelQueuedTasks();
+					synchronized (this) {
+						activeTask.cancelBeforeStart();
+						cancelQueuedTasks();
+					}
 					break;
 				}
 
+				if (!yield) {
+					sampleInventory(p, false);
+				}
 				activeTask.run(p, monitor);
-				if (!yield && checkpointBoundary != null && !monitor.isCancelled()) {
-					checkpointBoundary.run();
+				Runnable boundary = checkpointBoundary;
+				if (!yield && boundary != null && !monitor.isCancelled()) {
+					boundary.run();
 				}
 
 				synchronized (this) {
@@ -883,7 +1251,12 @@ public class AutoAnalysisManager {
 			}
 
 			if (!yield) {
-				notifyAnalysisEnded(monitor.isCancelled());
+				boolean workCancelled;
+				synchronized (this) {
+					workCancelled = cancellationBaseline != cancelledWork;
+				}
+				notifyAnalysisEnded(monitor.isCancelled() || workCancelled);
+				sampleInventory(program, true);
 				if (printTaskTimes) {
 					printTimedTasks();
 					saveTaskTimes();
@@ -912,8 +1285,15 @@ public class AutoAnalysisManager {
 			cancelQueuedTasks();
 		}
 
-		if (!isEnabled || queue.isEmpty() ||
-			(limitPriority != null && queue.getFirstPriority() >= limitPriority)) {
+		if (!isEnabled) {
+			return null;
+		}
+		if (continuation != null) {
+			var next = continuation;
+			continuation = null;
+			return new AnalysisTaskWrapper(next.task(), next.priority(), log);
+		}
+		if (queue.isEmpty() || (limitPriority != null && queue.getFirstPriority() >= limitPriority)) {
 			return null;
 		}
 		int nextTaskPriority = queue.getFirstPriority();
@@ -956,6 +1336,11 @@ public class AutoAnalysisManager {
 	 * Tell all the tasks that they are canceled.
 	 */
 	public synchronized void cancelQueuedTasks() {
+		if (continuation != null) {
+			var interrupted = continuation;
+			continuation = null;
+			recordCancelled(interrupted.task(), interrupted.priority());
+		}
 		while (!queue.isEmpty()) {
 			BackgroundCommand<Program> cmd = queue.getFirst();
 			if (cmd instanceof AnalysisWorkerCommand) {
@@ -964,8 +1349,24 @@ public class AutoAnalysisManager {
 					return;
 				}
 			}
+			int priority = queue.getFirstPriority();
 			cmd = queue.removeFirst();
-			cmd.dispose();
+			recordCancelled(cmd, priority);
+		}
+	}
+
+	private void recordCancelled(BackgroundCommand<Program> task, int priority) {
+		var counters = workloads.get(workloadKey(task, priority, false));
+		counters.queued--;
+		counters.finish(WorkOutcome.CANCELLED, 0);
+		recordCancelledWork(QueueCaptureResult.QUEUED_WORK_CANCELLED);
+		task.dispose();
+	}
+
+	private void recordCancelledWork(QueueCaptureResult reason) {
+		cancelledWork++;
+		if (checkpointInvalidReason == null) {
+			checkpointInvalidReason = reason;
 		}
 	}
 
@@ -975,8 +1376,21 @@ public class AutoAnalysisManager {
 			throw new IllegalArgumentException("Can't schedule a null command");
 		}
 		queue.add(cmd, priority);
-
+		String context = "Outside the analysis thread";
+		if (Thread.currentThread() == analysisThread) {
+			context = activeTask == null || activeTask.finished ? "Analysis thread between callbacks" :
+				"During callback: " + activeTask.taskName;
+		}
+		recordEnqueued(cmd, priority, context);
 		return startBackgroundAnalysis();
+	}
+
+	private void recordEnqueued(BackgroundCommand<Program> task, int priority, String context) {
+		var counters = workloads.computeIfAbsent(workloadKey(task, priority, true),
+			key -> new WorkloadCounters());
+		counters.queued++;
+		counters.scheduled++;
+		counters.lastEnqueueContext = context;
 	}
 
 	/**
@@ -1091,6 +1505,8 @@ public class AutoAnalysisManager {
 
 		synchronized (this) {
 			queue.clear();
+			continuation = null;
+			workloads.clear();
 			for (AnalysisTaskList list : taskArray) {
 				list.clear();
 			}
@@ -1699,6 +2115,7 @@ public class AutoAnalysisManager {
 		private TaskMonitor workerMonitor;
 
 		private boolean commandKilled;
+		private boolean workerCancelled;
 		private boolean returnValue;
 		private InvocationTargetException exception;
 
@@ -1760,10 +2177,11 @@ public class AutoAnalysisManager {
 
 		@Override
 		public boolean applyTo(Program p, TaskMonitor analysisMonitor) {
-			return applyTo(p, analysisMonitor, false);
+			return applyTo(p, analysisMonitor, false, null);
 		}
 
-		private boolean applyTo(Program p, TaskMonitor analysisMonitor, boolean traceProgress) {
+		private boolean applyTo(Program p, TaskMonitor analysisMonitor, boolean traceProgress,
+				java.util.function.Consumer<AnalysisProgressMonitor> publishPhase) {
 
 			synchronized (this) {
 				workerMonitor.removeCancelledListener(this);
@@ -1806,14 +2224,17 @@ public class AutoAnalysisManager {
 					worker.getClass());
 
 				TaskMonitor monitor = new JointTaskMonitor(workerMonitor, analysisMonitor);
-				try (var progress = traceProgress
-						? new AnalysisProgressMonitor(getName(), monitor) : null) {
+				try (var progress = publishPhase == null ? null :
+						new AnalysisProgressMonitor(getName(), monitor, traceProgress)) {
+					if (publishPhase != null) {
+						publishPhase.accept(progress);
+					}
 					returnValue = worker.analysisWorkerCallback(program, workerContext,
 						progress == null ? monitor : progress);
 				}
 			}
 			catch (CancelledException e) {
-				// ignore
+				workerCancelled = true;
 			}
 			catch (Throwable t) {
 				exception = new InvocationTargetException(t);

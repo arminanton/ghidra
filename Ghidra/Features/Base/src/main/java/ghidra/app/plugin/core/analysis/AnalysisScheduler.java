@@ -32,9 +32,57 @@ public class AnalysisScheduler {
 	private AddressSet removeSet;
 	private AddressSet addSet;
 
+	record AddressWork(long added, long removed, long discoveredAdded, long discoveredRemoved) {
+	}
+
+	private volatile AddressWork addressWork = new AddressWork(0, 0, 0, 0);
+
+	AddressWork getAddressWork() {
+		AnalysisTask task = scheduled;
+		AddressWork result = addressWork;
+		if (task != null && task.discardPending) {
+			return new AddressWork(0, 0, result.discoveredAdded(), result.discoveredRemoved());
+		}
+		return result;
+	}
+
+	private void updateAddressWork(boolean discovery) {
+		long added = Math.max(-1, addSet.getNumAddresses());
+		long removed = Math.max(-1, removeSet.getNumAddresses());
+		AddressWork previous = addressWork;
+		if (added == previous.added() && removed == previous.removed()) {
+			return;
+		}
+		long discoveredAdded = previous.discoveredAdded();
+		long discoveredRemoved = previous.discoveredRemoved();
+		if (discovery) {
+			discoveredAdded = observeDiscovery(discoveredAdded, added, previous.added());
+			discoveredRemoved = observeDiscovery(discoveredRemoved, removed, previous.removed());
+		}
+		addressWork = new AddressWork(added, removed, discoveredAdded, discoveredRemoved);
+	}
+
 	private boolean defaultEnablement;
 	private boolean enabled;
-	private boolean scheduled;
+	private volatile AnalysisTask scheduled;
+
+	private static long observeDiscovery(long total, long count, long previous) {
+		return count >= 0 && previous >= 0
+				? addAddressCounts(total, Math.max(0, count - previous)) : total;
+	}
+
+	static long addAddressCounts(long total, long count) {
+		return total >= Long.MAX_VALUE - count ? Long.MAX_VALUE : total + count;
+	}
+
+	private void discardCancelledInput() {
+		if (scheduled != null && scheduled.discardPending) {
+			getAddedAddressSet();
+			getRemovedAddressSet();
+			updateAddressWork(false);
+			scheduled = null;
+		}
+	}
 
 	AnalysisScheduler(AutoAnalysisManager analysisMgr, Analyzer analyzer) {
 		this.analysisMgr = analysisMgr;
@@ -65,11 +113,10 @@ public class AnalysisScheduler {
 	}
 
 	synchronized void schedule() {
-		// if not scheduled right now, schedule it
-		if (!scheduled && (!addSet.isEmpty() || !removeSet.isEmpty())) {
-			analysisMgr.schedule(new AnalysisTask(this, analysisMgr.getMessageLog()),
-				getPriority());
-			scheduled = true;
+		discardCancelledInput();
+		if (scheduled == null && (!addSet.isEmpty() || !removeSet.isEmpty())) {
+			scheduled = new AnalysisTask(this, analysisMgr.getMessageLog());
+			analysisMgr.schedule(scheduled, getPriority());
 		}
 	}
 
@@ -78,8 +125,9 @@ public class AnalysisScheduler {
 			return;
 		}
 
+		discardCancelledInput();
 		addSet.add(set);
-
+		updateAddressWork(true);
 		schedule();
 	}
 
@@ -88,8 +136,9 @@ public class AnalysisScheduler {
 			return;
 		}
 
+		discardCancelledInput();
 		addSet.add(addr);
-
+		updateAddressWork(true);
 		schedule();
 	}
 
@@ -98,8 +147,9 @@ public class AnalysisScheduler {
 			return;
 		}
 
+		discardCancelledInput();
 		removeSet.add(set);
-
+		updateAddressWork(true);
 		schedule();
 	}
 
@@ -108,8 +158,9 @@ public class AnalysisScheduler {
 			return;
 		}
 
+		discardCancelledInput();
 		removeSet.add(addr);
-
+		updateAddressWork(true);
 		schedule();
 	}
 
@@ -119,11 +170,13 @@ public class AnalysisScheduler {
 	}
 
 	synchronized void restorePending(AddressSet added, AddressSet removed) throws java.io.IOException {
-		if (!enabled || scheduled || !addSet.isEmpty() || !removeSet.isEmpty()) {
+		discardCancelledInput();
+		if (!enabled || scheduled != null || !addSet.isEmpty() || !removeSet.isEmpty()) {
 			throw new java.io.IOException("Scheduler state changed for " + getName());
 		}
 		addSet = added;
 		removeSet = removed;
+		updateAddressWork(false);
 		schedule();
 	}
 
@@ -186,13 +239,23 @@ public class AnalysisScheduler {
 
 	public boolean runAnalyzer(Program program, TaskMonitor monitor, MessageLog log)
 			throws CancelledException {
-		AddressSetView saveAddSet;
-		AddressSetView saveRemoveSet;
+		return runAnalyzer(program, monitor, log, null);
+	}
 
-		synchronized (this) {
-			saveAddSet = getAddedAddressSet();
-			saveRemoveSet = getRemovedAddressSet();
-			scheduled = false;
+	boolean runAnalyzer(Program program, TaskMonitor monitor, MessageLog log, AnalysisTask task)
+			throws CancelledException {
+		AnalysisTask.CallbackInput callback = task == null ? null : task.resumedInput;
+		if (callback == null) {
+			callback = takePendingInput(task);
+			if (callback == null) {
+				return false;
+			}
+		}
+		AddressSet saveAddSet = callback.added();
+		AddressSet saveRemoveSet = callback.removed();
+		if (task != null) {
+			task.input = new AnalysisTask.InputSize(saveAddSet.getNumAddresses(),
+				saveRemoveSet.getNumAddresses());
 		}
 
 		if (Boolean.getBoolean("ghidra.analysis.trace")) {
@@ -202,13 +265,25 @@ public class AnalysisScheduler {
 		}
 		monitor.setMessage(analyzer.getName());
 		monitor.setProgress(0);
-		boolean result = false;
+		boolean result = callback.resultSoFar();
+		boolean checkpointMode = isCheckpointing();
 		if (!saveAddSet.isEmpty()) {
-			var record = AnalysisWorkJournal.begin(checkpointKey, getName(), "added", program, saveAddSet);
+			var record = AnalysisWorkJournal.begin(checkpointKey, getName(), "added", program, saveAddSet,
+				checkpointMode);
 			try {
+				if (task != null) {
+					task.activeAdded = saveAddSet;
+				}
 				boolean value = analyzer.added(program, saveAddSet, monitor, log);
+				if (task != null && task.hasRequestedRemainder()) {
+					monitor.checkCancelled();
+				}
 				AnalysisWorkJournal.finish(record, value ? "returned-true" : "returned-false");
 				result |= value;
+				if (task != null && task.hasRequestedRemainder()) {
+					task.prepareContinuation(saveRemoveSet, result);
+					return result;
+				}
 			}
 			catch (CancelledException e) {
 				AnalysisWorkJournal.finish(record, "cancelled");
@@ -218,16 +293,23 @@ public class AnalysisScheduler {
 				AnalysisWorkJournal.finish(record, "exception");
 				reportFailure("added", saveAddSet, e);
 				if (!saveRemoveSet.isEmpty()) {
-					var deferred = AnalysisWorkJournal.begin(checkpointKey, getName(), "removed", program, saveRemoveSet);
+					var deferred = AnalysisWorkJournal.begin(checkpointKey, getName(), "removed", program,
+						saveRemoveSet, checkpointMode);
 					AnalysisWorkJournal.finish(deferred, "deferred");
 					reportFailure("pending-removed", saveRemoveSet, e);
 				}
 				throw e;
 			}
+			finally {
+				if (task != null) {
+					task.activeAdded = null;
+				}
+			}
 		}
 
 		if (!saveRemoveSet.isEmpty()) {
-			var record = AnalysisWorkJournal.begin(checkpointKey, getName(), "removed", program, saveRemoveSet);
+			var record = AnalysisWorkJournal.begin(checkpointKey, getName(), "removed", program,
+				saveRemoveSet, checkpointMode);
 			try {
 				boolean value = analyzer.removed(program, saveRemoveSet, monitor, log);
 				AnalysisWorkJournal.finish(record, value ? "returned-true" : "returned-false");
@@ -247,8 +329,24 @@ public class AnalysisScheduler {
 		return result;
 	}
 
+	private synchronized AnalysisTask.CallbackInput takePendingInput(AnalysisTask task) {
+		if (task != null && task.discardPending) {
+			discardCancelledInput();
+			return null;
+		}
+		var callback = new AnalysisTask.CallbackInput(getAddedAddressSet(), getRemovedAddressSet(),
+			false);
+		updateAddressWork(false);
+		scheduled = null;
+		return callback;
+	}
+
+	private boolean isCheckpointing() {
+		return analysisMgr.hasCheckpointBoundary() || Boolean.getBoolean("ghidra.analysis.checkpoint");
+	}
+
 	private void reportFailure(String operation, AddressSetView input, RuntimeException cause) {
-		if (!Boolean.getBoolean("ghidra.analysis.checkpoint")) {
+		if (!isCheckpointing()) {
 			return;
 		}
 		Msg.error(this, "CHECKPOINT_ANALYZER_FAILURE task=%s operation=%s inputRanges=%d reason=%s"
@@ -263,10 +361,12 @@ public class AnalysisScheduler {
 	 * Notify this analyzer that a run has been canceled.
 	 */
 	public void runCanceled() {
-		// throw away saved up address sets to be analyzed
-		getAddedAddressSet();
-		getRemovedAddressSet();
-		scheduled = false;
+		// Manager cancellation can already hold the queue lock. The scheduler observes
+		// the token before touching its sets again, without reversing lock order.
+		AnalysisTask task = scheduled;
+		if (task != null) {
+			task.discardPending = true;
+		}
 	}
 
 	@Override

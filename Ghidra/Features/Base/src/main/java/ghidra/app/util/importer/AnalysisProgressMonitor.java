@@ -33,6 +33,7 @@ public final class AnalysisProgressMonitor extends WrappingTaskMonitor implement
 
 	private final java.util.concurrent.ScheduledFuture<?> heartbeat;
 	private final LongSupplier nanoTime;
+	private final Object phaseLock = new Object();
 
 	private long maximum;
 	private long completed;
@@ -43,74 +44,103 @@ public final class AnalysisProgressMonitor extends WrappingTaskMonitor implement
 	private boolean indeterminate;
 
 	public AnalysisProgressMonitor(String name, TaskMonitor delegate) {
-		this(name, delegate, System::nanoTime);
+		this(name, delegate, true);
+	}
+
+	/**
+	 * Tracks live analyzer counters, optionally emitting a diagnostic heartbeat.
+	 * @param name the analyzer or callback name
+	 * @param delegate the caller's monitor
+	 * @param reportHeartbeat whether to log timed thread and phase samples
+	 */
+	public AnalysisProgressMonitor(String name, TaskMonitor delegate, boolean reportHeartbeat) {
+		this(name, delegate, System::nanoTime, reportHeartbeat);
 	}
 
 	AnalysisProgressMonitor(String name, TaskMonitor delegate, LongSupplier nanoTime) {
+		this(name, delegate, nanoTime, true);
+	}
+
+	private AnalysisProgressMonitor(String name, TaskMonitor delegate, LongSupplier nanoTime,
+			boolean reportHeartbeat) {
 		super(delegate);
 		this.nanoTime = nanoTime;
 		long launch = nanoTime.getAsLong();
 		lastChange = rateStart = launch;
 		Thread worker = Thread.currentThread();
-		heartbeat = HEARTBEATS.scheduleWithFixedDelay(() -> {
+		heartbeat = reportHeartbeat ? HEARTBEATS.scheduleWithFixedDelay(() -> {
 			StackTraceElement[] stack = worker.getStackTrace();
 			if (stack.length > 0) {
 				ghidra.util.Msg.info(this, "%s active for %.0fs, thread=%s, sampled at %s, %s"
 						.formatted(name, (nanoTime.getAsLong() - launch) * 1e-9,
 							worker.getState(), stack[0], snapshot()));
 			}
-		}, 10, 10, java.util.concurrent.TimeUnit.SECONDS);
+		}, 10, 10, java.util.concurrent.TimeUnit.SECONDS) : null;
 	}
 
 	@Override
 	public void close() {
-		heartbeat.cancel(false);
+		if (heartbeat != null) {
+			heartbeat.cancel(false);
+		}
 	}
 
 	@Override
 	public synchronized void initialize(long max) {
 		super.initialize(max);
-		maximum = max;
-		completed = 0;
-		indeterminate = false;
-		lastChange = nanoTime.getAsLong();
-		resetRate(lastChange);
+		synchronized (phaseLock) {
+			maximum = max;
+			completed = 0;
+			indeterminate = false;
+			lastChange = nanoTime.getAsLong();
+			resetRate(lastChange);
+		}
 	}
 
 	@Override
 	public synchronized void setMaximum(long max) {
 		super.setMaximum(max);
-		if (maximum != max) {
-			maximum = max;
-			resetRate(nanoTime.getAsLong());
+		synchronized (phaseLock) {
+			if (maximum != max) {
+				maximum = max;
+				resetRate(nanoTime.getAsLong());
+			}
 		}
 	}
 
 	@Override
 	public synchronized void setIndeterminate(boolean value) {
 		super.setIndeterminate(value);
-		if (indeterminate != value) {
-			indeterminate = value;
-			resetRate(nanoTime.getAsLong());
+		synchronized (phaseLock) {
+			if (indeterminate != value) {
+				indeterminate = value;
+				resetRate(nanoTime.getAsLong());
+			}
 		}
 	}
 
 	@Override
 	public synchronized void setMessage(String value) {
 		super.setMessage(value);
-		message = value;
+		synchronized (phaseLock) {
+			message = value;
+		}
 	}
 
 	@Override
 	public synchronized void setProgress(long value) {
 		super.setProgress(value);
-		recordProgress(value);
+		synchronized (phaseLock) {
+			recordProgress(value);
+		}
 	}
 
 	@Override
 	public synchronized void incrementProgress(long increment) {
 		super.incrementProgress(increment);
-		recordProgress(completed + increment);
+		synchronized (phaseLock) {
+			recordProgress(completed + increment);
+		}
 	}
 
 	private void recordProgress(long value) {
@@ -141,19 +171,41 @@ public final class AnalysisProgressMonitor extends WrappingTaskMonitor implement
 		return completed == total ? 100.0 : Math.min(99.9, 100.0 * completed / total);
 	}
 
-	synchronized String snapshot() {
-		long now = nanoTime.getAsLong();
+	/** Returns the original monitor for a nested scheduler callback with its own phase counters. */
+	public TaskMonitor getWrappedMonitor() {
+		return delegate;
+	}
+
+	/** Analyzer-reported phase counters. A nonpositive remaining time means no fresh estimate. */
+	public record PhaseStatus(String message, long completed, long maximum, boolean determinate,
+			long nanosSinceChange, double remainingSeconds) {
+	}
+
+	/** Returns the latest completed counter and a phase estimate when recent samples support it. */
+	public PhaseStatus getPhaseStatus() {
+		// The UI can sample this state even while the delegate's progress method is running.
+		synchronized (phaseLock) {
+			long now = nanoTime.getAsLong();
+			boolean determinate =
+				!indeterminate && maximum > 0 && completed >= 0 && completed <= maximum;
+			return new PhaseStatus(message, completed, maximum, determinate, now - lastChange,
+				determinate ? Math.max(0, remainingSeconds(now)) : 0);
+		}
+	}
+
+	String snapshot() {
+		PhaseStatus phase = getPhaseStatus();
 		String progress = "phase progress unknown";
-		if (!indeterminate && maximum > 0 && completed >= 0 && completed <= maximum) {
-			progress = "phase %d/%d (%.1f%%)".formatted(completed, maximum,
-				percentForDisplay(completed, maximum));
-			double eta = remainingSeconds(now);
+		if (phase.determinate()) {
+			progress = "phase %d/%d (%.1f%%)".formatted(phase.completed(), phase.maximum(),
+				percentForDisplay(phase.completed(), phase.maximum()));
+			double eta = phase.remainingSeconds();
 			if (eta > 0) {
 				progress += eta < 0.1 ? ", phase ETA <0.1s" : ", phase ETA %.1fs".formatted(eta);
 			}
 		}
-		return "%s, %s, last counter change %.1fs ago".formatted(message, progress,
-			(now - lastChange) * 1e-9);
+		return "%s, %s, last counter change %.1fs ago".formatted(phase.message(), progress,
+			phase.nanosSinceChange() * 1e-9);
 	}
 
 	private double remainingSeconds(long now) {
