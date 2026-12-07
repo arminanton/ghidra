@@ -29,9 +29,10 @@ import ghidra.program.model.listing.Program;
 final class AnalysisWorkJournal {
 	private static final java.util.concurrent.atomic.AtomicLong SEQUENCE = new java.util.concurrent.atomic.AtomicLong();
 
-	static Path begin(String key, String analyzer, String operation, Program program, AddressSetView input) {
+	static Path begin(String key, String analyzer, String operation, Program program,
+			AddressSetView input, boolean checkpointMode) {
 		String directory = System.getenv("GHIDRA_CHECKPOINT_JOURNAL");
-		if (directory == null || !Boolean.getBoolean("ghidra.analysis.checkpoint")) {
+		if (directory == null || !checkpointMode) {
 			return null;
 		}
 		try {

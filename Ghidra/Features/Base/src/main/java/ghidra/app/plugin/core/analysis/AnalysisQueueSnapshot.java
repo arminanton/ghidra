@@ -20,15 +20,29 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.zip.*;
 
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager.QueueCaptureResult;
 import ghidra.app.services.AnalyzerCheckpointState;
 import ghidra.framework.cmd.BackgroundCommand;
 import ghidra.program.model.address.*;
 import ghidra.program.model.listing.Program;
 
-/** Encodes ordinary scheduled analyzer inputs and explicitly contributed private analyzer state. */
+/** Encodes pending work, the active continuation, and contributed private analyzer state. */
 final class AnalysisQueueSnapshot {
 	private static final String LEGACY_FORMAT = "Ghidra analysis queue 3";
-	private static final String FORMAT = "Ghidra analysis queue 4";
+	private static final String STATE_FORMAT = "Ghidra analysis queue 4";
+	private static final String CONTINUATION_FORMAT = "Ghidra analysis queue 5";
+
+	// The continuation belongs to the callback that yielded. Ordinary pending work,
+	// including work for the same analyzer, must run after that callback continues.
+	record Continuation(String schedulerKey, int priority, AddressSet added, AddressSet removed,
+			boolean resultSoFar) {
+
+		private boolean belongsTo(AnalysisScheduler scheduler) {
+			return scheduler != null && priority == scheduler.getPriority() &&
+				scheduler.getAnalyzer() instanceof AnalyzerCheckpointState &&
+				(!added.isEmpty() || !removed.isEmpty());
+		}
+	}
 
 	private record Pending(AnalysisScheduler scheduler, AddressSet added, AddressSet removed) {}
 
@@ -38,8 +52,29 @@ final class AnalysisQueueSnapshot {
 	static boolean write(Path path, Program program, List<BackgroundCommand<Program>> pending,
 			Map<String, AnalysisScheduler> schedulers, AddressSetView protectedLocations,
 			long returnedTrue, long returnedFalse) throws IOException {
-		if (pending.isEmpty() || pending.stream().anyMatch(c -> c.getClass() != AnalysisTask.class)) {
-			return false;
+		return writeWithStatus(path, program, pending, schedulers, protectedLocations, returnedTrue,
+			returnedFalse) == QueueCaptureResult.WRITTEN;
+	}
+
+	static QueueCaptureResult writeWithStatus(Path path, Program program,
+			List<BackgroundCommand<Program>> pending, Map<String, AnalysisScheduler> schedulers,
+			AddressSetView protectedLocations, long returnedTrue, long returnedFalse)
+			throws IOException {
+		return writeWithStatus(path, program, pending, schedulers, protectedLocations, returnedTrue,
+			returnedFalse, null);
+	}
+
+	static QueueCaptureResult writeWithStatus(Path path, Program program,
+			List<BackgroundCommand<Program>> pending, Map<String, AnalysisScheduler> schedulers,
+			AddressSetView protectedLocations, long returnedTrue, long returnedFalse,
+			Continuation continuation) throws IOException {
+		if (pending.isEmpty() && continuation == null) {
+			return QueueCaptureResult.EMPTY;
+		}
+		if (pending.stream().anyMatch(c -> c.getClass() != AnalysisTask.class) ||
+			(continuation != null &&
+				!continuation.belongsTo(schedulers.get(continuation.schedulerKey())))) {
+			return QueueCaptureResult.UNSUPPORTED_COMMAND;
 		}
 		var states = new TreeMap<String, AnalyzerState>();
 		for (var entry : participants(schedulers).entrySet()) {
@@ -47,7 +82,7 @@ final class AnalysisQueueSnapshot {
 			int version = analyzer.getCheckpointStateVersion();
 			byte[] payload = analyzer.captureCheckpointState(program);
 			if (payload == null) {
-				return false;
+				return QueueCaptureResult.ANALYZER_STATE_UNAVAILABLE;
 			}
 			if (version <= 0 || payload.length > AnalyzerCheckpointState.MAX_STATE_BYTES) {
 				throw new IOException("Invalid checkpoint state version or size for " + entry.getKey());
@@ -56,7 +91,7 @@ final class AnalysisQueueSnapshot {
 		}
 		try (var out = new DataOutputStream(new BufferedOutputStream(
 				new GZIPOutputStream(Files.newOutputStream(path))))) {
-			out.writeUTF(FORMAT);
+			out.writeUTF(continuation == null ? STATE_FORMAT : CONTINUATION_FORMAT);
 			out.writeUTF(program.getExecutableSHA256());
 			out.writeUTF(program.getLanguageID().toString());
 			out.writeLong(returnedTrue);
@@ -77,12 +112,19 @@ final class AnalysisQueueSnapshot {
 				out.writeInt(state.payload().length);
 				out.write(state.payload());
 			}
+			if (continuation != null) {
+				out.writeUTF(continuation.schedulerKey());
+				out.writeInt(continuation.priority());
+				writeRanges(out, continuation.added());
+				writeRanges(out, continuation.removed());
+				out.writeBoolean(continuation.resultSoFar());
+			}
 		}
-		return true;
+		return QueueCaptureResult.WRITTEN;
 	}
 
 	record Restored(AddressSet protectedLocations, long returnedTrue, long returnedFalse,
-			int participatingAnalyzers) {}
+			int participatingAnalyzers, int reconstructedAnalyzers, Continuation continuation) {}
 
 	/**
 	 * Restores queue framing, pending tasks, and participant analyzer private state.
@@ -98,7 +140,8 @@ final class AnalysisQueueSnapshot {
 		try (var in = new DataInputStream(new BufferedInputStream(
 				new GZIPInputStream(Files.newInputStream(path))))) {
 			String format = in.readUTF();
-			if ((!FORMAT.equals(format) && !LEGACY_FORMAT.equals(format)) ||
+			boolean hasContinuation = CONTINUATION_FORMAT.equals(format);
+			if ((!hasContinuation && !STATE_FORMAT.equals(format) && !LEGACY_FORMAT.equals(format)) ||
 				!in.readUTF().equals(program.getExecutableSHA256()) ||
 				!in.readUTF().equals(program.getLanguageID().toString())) {
 				throw new IOException("Incompatible queue or program identity");
@@ -109,7 +152,7 @@ final class AnalysisQueueSnapshot {
 			}
 			var protectedLocations = readRanges(in, program);
 			int count = in.readInt();
-			if (count <= 0 || count > schedulers.size()) {
+			if (count < (hasContinuation ? 0 : 1) || count > schedulers.size()) {
 				throw new IOException("Invalid scheduler count " + count);
 			}
 			var pending = new ArrayList<Pending>(count);
@@ -125,23 +168,40 @@ final class AnalysisQueueSnapshot {
 			}
 			var participants = participants(schedulers);
 			var states = readStates(in, format, participants);
+			Continuation continuation = null;
+			if (hasContinuation) {
+				String key = in.readUTF();
+				int priority = in.readInt();
+				continuation = new Continuation(key, priority, readRanges(in, program),
+					readRanges(in, program), in.readBoolean());
+				if (!continuation.belongsTo(schedulers.get(key)) || !states.containsKey(key)) {
+					throw new IOException("Missing or incompatible checkpoint continuation for " + key);
+				}
+			}
 			if (in.read() != -1) {
 				throw new IOException("Unexpected trailing queue data");
 			}
-			for (var entry : states.entrySet()) {
-				participants.get(entry.getKey()).restoreCheckpointState(program, entry.getValue());
+			for (var entry : participants.entrySet()) {
+				byte[] state = states.get(entry.getKey());
+				if (state == null) {
+					entry.getValue().restoreWithoutCheckpointState(program);
+				}
+				else {
+					entry.getValue().restoreCheckpointState(program, state);
+				}
 			}
 			for (var task : pending) {
 				task.scheduler().restorePending(task.added(), task.removed());
 			}
-			return new Restored(protectedLocations, returnedTrue, returnedFalse, participants.size());
+			return new Restored(protectedLocations, returnedTrue, returnedFalse, participants.size(),
+				participants.size() - states.size(), continuation);
 		}
 	}
 
 	private static Map<String, byte[]> readStates(DataInputStream in, String format,
 			Map<String, AnalyzerCheckpointState> participants) throws IOException {
 		int count = LEGACY_FORMAT.equals(format) ? 0 : in.readInt();
-		if (count != participants.size()) {
+		if (count < 0 || count > participants.size()) {
 			throw new IOException("Checkpoint participants changed or their private state is missing");
 		}
 		var states = new TreeMap<String, byte[]>();
@@ -162,6 +222,12 @@ final class AnalysisQueueSnapshot {
 			byte[] payload = new byte[length];
 			in.readFully(payload);
 			states.put(key, payload);
+		}
+		for (var participant : participants.entrySet()) {
+			if (!states.containsKey(participant.getKey()) &&
+				!participant.getValue().canRestoreWithoutCheckpointState()) {
+				throw new IOException("Missing checkpoint state for " + participant.getKey());
+			}
 		}
 		return states;
 	}

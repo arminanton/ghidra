@@ -50,6 +50,26 @@ public interface AnalyzerCheckpointState extends Analyzer {
 	byte[] captureCheckpointState(Program program) throws IOException;
 
 	/**
+	 * Indicates whether this analyzer can reconstruct equivalent state from a checkpoint's
+	 * durable program database when an older checkpoint has no entry for it.
+	 * @return true only when recovery without a payload is supported
+	 */
+	default boolean canRestoreWithoutCheckpointState() {
+		return false;
+	}
+
+	/**
+	 * Reconstructs private state from the durable program database for an older checkpoint
+	 * that lacks a state entry for this analyzer. This does not replace validation of a
+	 * payload that is present.
+	 * @param program the restored program
+	 * @throws IOException if the state cannot be reconstructed
+	 */
+	default void restoreWithoutCheckpointState(Program program) throws IOException {
+		throw new IOException("Analyzer must implement reconstruction from the program database");
+	}
+
+	/**
 	 * Restores private state after the analyzer is re-created and its normal options initialize.
 	 * The queue invokes this method before dispatching restored work. Implementations should
 	 * validate their entire payload before modifying private state.

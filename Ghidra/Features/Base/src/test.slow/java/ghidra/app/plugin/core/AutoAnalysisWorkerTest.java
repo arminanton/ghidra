@@ -146,6 +146,11 @@ public class AutoAnalysisWorkerTest extends AbstractGhidraHeadedIntegrationTest 
 			var restored = AutoAnalysisManager.getAnalysisManager(restoredBuilder.getProgram());
 			restored.restorePendingQueue(snapshot);
 			assertTrue(restored.getProtectedLocations().contains(start));
+			var originalStatus = manager.getRunStatus();
+			var restoredStatus = restored.getRunStatus();
+			assertEquals(originalStatus.queued(), restoredStatus.queued());
+			assertEquals(originalStatus.suspended(), restoredStatus.suspended());
+			assertNull(restoredStatus.active());
 			assertTrue(restored.writePendingQueue(restoredSnapshot));
 			assertEquals(-1L, Files.mismatch(snapshot, restoredSnapshot));
 		}
