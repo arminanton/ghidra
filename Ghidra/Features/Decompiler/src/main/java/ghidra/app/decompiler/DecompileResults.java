@@ -59,6 +59,7 @@ public class DecompileResults {
 	private HighFunction hfunc; // HighFunction parsed from xml
 	private HighParamID hparamid; //Parameter ID information
 	private ClangTokenGroup docroot; // C code parsed from XML
+	private boolean decodedDocument;
 	private String errMsg; // Error message from decompiler
 	private DecompileProcess.DisposeState processState;
 
@@ -106,6 +107,10 @@ public class DecompileResults {
 	 */
 	public boolean decompileCompleted() {
 		return ((hfunc != null) || (hparamid != null));
+	}
+
+	boolean hasCompleteHostedDocument() {
+		return decodedDocument && hfunc != null && docroot != null;
 	}
 
 	public Function getFunction() {
@@ -244,6 +249,7 @@ public class DecompileResults {
 				}
 			}
 			decoder.closeElement(docel);
+			decodedDocument = true;
 		}
 		catch (DecoderException e) {		// Error while walking the DOM
 			errMsg = e.getMessage();

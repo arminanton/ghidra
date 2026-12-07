@@ -20,6 +20,7 @@ import static ghidra.program.model.pcode.AttributeId.*;
 import static ghidra.program.model.pcode.ElementId.*;
 
 import java.io.*;
+import java.util.List;
 import java.util.ArrayList;
 
 import generic.jar.ResourceFile;
@@ -262,23 +263,15 @@ public class DecompInterface {
 		if (decompProcess == null) {
 			decompProcess = DecompileProcessFactory.get();
 		}
-		else if (!decompProcess.isReady()) {
+		else if (!decompProcess.isReady() && !decompProcess.isHostedWorker()) {
 			DecompileProcessFactory.release(decompProcess);
 			decompProcess = DecompileProcessFactory.get();
 		}
-		long uniqueBase = UniqueLayout.SLEIGH_BASE.getOffset(pcodelanguage);
-		XmlEncode xmlEncode = new XmlEncode(false);
-		pcodelanguage.encodeTranslator(xmlEncode, program.getAddressFactory(), uniqueBase);
-		String tspec = xmlEncode.toString();
-		xmlEncode.clear();
-		dtmanage.encodeCoreTypes(xmlEncode);
-		String coretypes = xmlEncode.toString();
-		SleighLanguageDescription sleighdescription = pcodelanguage.getLanguageDescription();
-		ResourceFile pspecfile = sleighdescription.getSpecFile();
-		String pspecxml = fileToString(pspecfile);
-		xmlEncode.clear();
-		compilerSpec.encode(xmlEncode);
-		String cspecxml = xmlEncode.toString();
+		Registration registration = registration();
+		String pspecxml = registration.processor();
+		String cspecxml = registration.compiler();
+		String tspec = registration.translator();
+		String coretypes = registration.coreTypes();
 		baseEncodingSet = new EncodeDecodeSet(program);
 
 		decompCallback.setErrorMessage("");
@@ -345,6 +338,124 @@ public class DecompInterface {
 				throw new IOException("Could not set signature settings");
 			}
 		}
+	}
+
+	record Registration(String processor, String compiler, String translator, String coreTypes) {}
+
+	Registration registration() throws IOException {
+		long uniqueBase = UniqueLayout.SLEIGH_BASE.getOffset(pcodelanguage);
+		XmlEncode xmlEncode = new XmlEncode(false);
+		pcodelanguage.encodeTranslator(xmlEncode, program.getAddressFactory(), uniqueBase);
+		String tspec = xmlEncode.toString();
+		xmlEncode.clear();
+		dtmanage.encodeCoreTypes(xmlEncode);
+		String coretypes = xmlEncode.toString();
+		SleighLanguageDescription sleighdescription = pcodelanguage.getLanguageDescription();
+		ResourceFile pspecfile = sleighdescription.getSpecFile();
+		String pspecxml = fileToString(pspecfile);
+		xmlEncode.clear();
+		compilerSpec.encode(xmlEncode);
+		String cspecxml = xmlEncode.toString();
+		return new Registration(pspecxml, cspecxml, tspec, coretypes);
+	}
+
+	void prepareHosted(Program frozen, DecompileOptions requested, boolean jumpTables)
+			throws IOException {
+		program = frozen;
+		toggleJumpLoads(jumpTables);
+		if (!(frozen.getLanguage() instanceof SleighLanguage language) ||
+			!(frozen.getCompilerSpec() instanceof BasicCompilerSpec) ||
+			requested.getNameTransformer().getClass() != IdentityNameTransformer.class) {
+			throw new IOException("Hosted continuation requires Sleigh and the standard name transformer");
+		}
+		options = requested;
+		pcodelanguage = language;
+		compilerSpec = frozen.getCompilerSpec();
+		dtmanage = new PcodeDataTypeManager(frozen, requested.getNameTransformer());
+		decompCallback = new DecompileCallback(frozen, language, compilerSpec, dtmanage);
+		baseEncodingSet = new EncodeDecodeSet(frozen);
+	}
+
+	HostedDecompilerSession.Outcome runHosted(Function function, List<String> command,
+			HostedQueryJournal startup, HostedQueryJournal journal, boolean resume, boolean allowSuspend,
+			boolean captureJournal,
+			int timeoutSecs,
+			TaskMonitor monitor, HostedIncrementalCheckpoint recorder, boolean captureResult)
+			throws Exception {
+		decompProcess = new DecompileProcess(command, resume ? null : startup);
+		monitor.addCancelledListener(monitorListener);
+		try (AutoCloseable reap = decompProcess::finishHostedWorker) {
+			monitor.checkCancelled();
+			if (resume) {
+				decompProcess.replayHostedStartup(decompCallback, program, startup);
+			}
+			else {
+				initializeProcess();
+			}
+			monitor.checkCancelled();
+			dtmanage.clearTemporaryIds();
+			Address entry = function.getEntryPoint();
+			decompCallback.setFunction(function, entry, null);
+			EncodeDecodeSet encoding = setupEncodeDecode(entry);
+			encoding.mainQuery.clear();
+			AddressXML.encode(encoding.mainQuery, entry);
+			decompProcess.setMaxResultSize(options.getMaxPayloadMBytes());
+			int replayed = resume ? journal.count() : 0;
+			boolean suspended = decompProcess.hostedDecompile(decompCallback, encoding, timeoutSecs,
+				journal, resume, allowSuspend, captureJournal, recorder);
+			monitor.checkCancelled();
+			if (suspended) {
+				return new HostedDecompilerSession.Outcome(true, null, replayed,
+					decompProcess.hostedCallbackCount());
+			}
+			var result = new DecompileResults(function, pcodelanguage, compilerSpec, dtmanage,
+				decompCallback.getErrorMessage(), encoding.mainResponse, decompProcess.getDisposeState());
+			if (!result.hasCompleteHostedDocument()) {
+				throw new IOException("Hosted decompile did not produce a complete function and C result: " +
+					result.getErrorMessage());
+			}
+			return new HostedDecompilerSession.Outcome(false, result, replayed,
+				decompProcess.hostedCallbackCount(), null, null,
+				captureResult ? encoding.mainResponse.copyIngestedBytes() : null,
+				captureResult ? serializeJournal(journal) : null);
+		}
+		finally {
+			monitor.removeCancelledListener(monitorListener);
+		}
+	}
+
+	boolean isJumpLoadsEnabled() {
+		return jumpLoad;
+	}
+
+	private static byte[] serializeJournal(HostedQueryJournal journal) throws IOException {
+		var output = new java.io.ByteArrayOutputStream();
+		journal.save(output);
+		return output.toByteArray();
+	}
+
+	DecompileResults decodeHostedDocument(Function function, java.nio.file.Path document,
+			HostedQueryJournal journal, String message) throws Exception {
+		if (function == null) {
+			throw new IOException("Hosted function is absent from the active Program");
+		}
+		Address entry = function.getEntryPoint();
+		dtmanage.clearTemporaryIds();
+		decompCallback.setFunction(function, entry, null);
+		var encoding = setupEncodeDecode(entry);
+		var reader = new DecompileProcess(null);
+		reader.replayHostedFunction(decompCallback, encoding, journal);
+		try (var input = java.nio.file.Files.newInputStream(document)) {
+			encoding.mainResponse.open((long) options.getMaxPayloadMBytes() << 20, "hosted response");
+			encoding.mainResponse.ingestStream(input);
+			encoding.mainResponse.endIngest();
+		}
+		var result = new DecompileResults(function, pcodelanguage, compilerSpec, dtmanage,
+			message, encoding.mainResponse, DecompileProcess.DisposeState.NOT_DISPOSED);
+		if (!result.hasCompleteHostedDocument()) {
+			throw new IOException("Saved hosted response is incomplete: " + result.getErrorMessage());
+		}
+		return result;
 	}
 
 	protected void verifyProcess() throws IOException, DecompileException {
@@ -768,7 +879,6 @@ public class DecompInterface {
 	 */
 	public synchronized DecompileResults decompileFunction(Function func, int timeoutSecs,
 			TaskMonitor monitor) {
-
 		dtmanage.clearTemporaryIds();
 		errorMessage = "";
 

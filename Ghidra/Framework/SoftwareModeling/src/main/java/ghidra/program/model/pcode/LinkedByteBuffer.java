@@ -349,6 +349,20 @@ public class LinkedByteBuffer {
 		currentBuffer.length = currentPos;	// Any bytes after are not in the buffer
 	}
 
+	byte[] copyIngestedBytes() {
+		if (asNeededStream != null) {
+			throw new IllegalStateException("Cannot copy a lazily ingested stream");
+		}
+		byte[] copy = new byte[Math.toIntExact(byteCount)];
+		int offset = 0;
+		for (ArrayIter page = initialBuffer; offset < copy.length; page = page.next) {
+			int length = Math.min(page.length, copy.length - offset);
+			System.arraycopy(page.array, 0, copy, offset, length);
+			offset += length;
+		}
+		return copy;
+	}
+
 	public Position allocatePosition() {
 		return new Position();
 	}

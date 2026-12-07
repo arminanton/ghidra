@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Inspect a durable hosted decompiler session. A Ghidra project is not opened.
+set -eu
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+exec "$script_dir/launch.sh" fg jdk Ghidra-Hosted-Status 512M "" \
+    ghidra.app.decompiler.HostedDecompilerStatus "$@"
