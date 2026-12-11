@@ -17,6 +17,9 @@ package ghidra.app.util.headless;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.LinkOption;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.net.*;
 import java.nio.file.Path;
 import java.util.*;
@@ -203,6 +206,8 @@ public class AnalyzeHeadless implements GhidraLaunchable {
 		}
 		HeadlessOptions options = analyzer.getOptions();
 		parseOptions(options, args, optionStartIndex, ghidraURL, filesToImport);
+		validateAnalysisStatusPath(options, ghidraURL == null ? args[0] : null, projectName,
+			logFile, scriptLogFile, filesToImport);
 
 		// Ensure that we do not rely on prompting user for allowing server access
 		if (options.allowAllAccess) {
@@ -580,6 +585,106 @@ public class AnalyzeHeadless implements GhidraLaunchable {
 		catch (java.nio.file.InvalidPathException e) {
 			throw new InvalidInputException("Invalid path for " + option + ": " + input);
 		}
+	}
+
+	static void validateAnalysisStatusPath(HeadlessOptions options, String projectLocation,
+			String projectName, File logFile, File scriptLogFile, List<File> inputs)
+			throws InvalidInputException {
+		if (options == null || options.analysisStatusFile == null) {
+			return;
+		}
+		Path statusPath = resolveNormalizedOrRealPath(options.analysisStatusFile);
+		if (inputs != null) {
+			for (File input : inputs) {
+				if (input != null) {
+					rejectStatusOverlap(statusPath, resolveNormalizedOrRealPath(input.toPath()),
+						"-import input");
+				}
+			}
+		}
+		if (logFile != null) {
+			rejectStatusOverlap(statusPath, resolveNormalizedOrRealPath(logFile.toPath()), "-log");
+		}
+		if (scriptLogFile != null) {
+			rejectStatusOverlap(statusPath, resolveNormalizedOrRealPath(scriptLogFile.toPath()),
+				"-scriptLog");
+		}
+		if (projectLocation != null && !projectLocation.isBlank()) {
+			Path locationPath = resolveNormalizedOrRealPath(Path.of(projectLocation));
+			if (statusPath.equals(locationPath) || locationPath.startsWith(statusPath)) {
+				throw new InvalidInputException(
+					"-analysisStatus overlaps project location directory: " +
+						options.analysisStatusFile);
+			}
+			if (projectName != null && !projectName.isBlank()) {
+				String cleanName = projectName.endsWith(".gpr")
+					? projectName.substring(0, projectName.length() - 4)
+					: projectName;
+				rejectStatusOverlap(statusPath,
+					resolveNormalizedOrRealPath(locationPath.resolve(cleanName + ".gpr")),
+					"project .gpr file");
+				rejectStatusOverlap(statusPath,
+					resolveNormalizedOrRealPath(locationPath.resolve(cleanName + ".rep")),
+					"project .rep directory");
+			}
+		}
+		if (options.analysisCheckpointDirectory != null) {
+			rejectStatusOverlap(statusPath,
+				resolveNormalizedOrRealPath(options.analysisCheckpointDirectory),
+				"-analysisCheckpointDirectory");
+		}
+		if (options.resumeAnalysisCheckpoint != null) {
+			rejectStatusOverlap(statusPath,
+				resolveNormalizedOrRealPath(options.resumeAnalysisCheckpoint),
+				"-resumeAnalysisCheckpoint");
+		}
+	}
+
+	private static void rejectStatusOverlap(Path statusPath, Path targetPath, String label)
+			throws InvalidInputException {
+		if (statusPath.equals(targetPath) || statusPath.startsWith(targetPath) ||
+				targetPath.startsWith(statusPath)) {
+			throw new InvalidInputException(
+				"-analysisStatus overlaps " + label + ": " + statusPath + " vs " + targetPath);
+		}
+	}
+
+	private static Path resolveNormalizedOrRealPath(Path path) {
+		Path current = path.toAbsolutePath().normalize();
+		Deque<String> suffix = new ArrayDeque<>();
+		while (current != null && !java.nio.file.Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+			Path name = current.getFileName();
+			if (name != null) {
+				suffix.addFirst(name.toString());
+			}
+			current = current.getParent();
+		}
+		Path base = current;
+		if (base != null) {
+			try {
+				base = base.toRealPath();
+			}
+			catch (IOException e) {
+				Path parent = base.getParent();
+				Path leaf = base.getFileName();
+				if (parent != null && leaf != null) {
+					try {
+						base = parent.toRealPath().resolve(leaf);
+					}
+					catch (IOException ignored) {
+						// fall back to normalized absolute path
+					}
+				}
+			}
+		}
+		else {
+			base = path.toAbsolutePath().normalize();
+			suffix.clear();
+		}
+		for (String part : suffix) {
+			base = base.resolve(part);
+		}
+		return base.normalize();
 	}
 
 	private void validateCheckpointOptions(HeadlessOptions options, URL url, List<File> inputs)

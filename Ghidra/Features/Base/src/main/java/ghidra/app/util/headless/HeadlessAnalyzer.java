@@ -404,6 +404,13 @@ public class HeadlessAnalyzer {
 		var recovery = options.resumeAnalysisCheckpoint == null ? null
 				: HeadlessAnalysisCheckpoint.verify(options.resumeAnalysisCheckpoint);
 
+		try {
+			AnalyzeHeadless.validateAnalysisStatusPath(options, projectLocation, projectName,
+				null, null, filesToImport);
+		}
+		catch (ghidra.util.exception.InvalidInputException e) {
+			throw new IOException(e.getMessage(), e);
+		}
 		var location = java.nio.file.Path.of(projectLocation).toAbsolutePath().normalize();
 		if (recovery != null) {
 			var generation = recovery.database().getParent();
@@ -1102,6 +1109,8 @@ public class HeadlessAnalyzer {
 				: legacyResume == null ? null : java.nio.file.Path.of(legacyResume);
 		boolean restoring = checkpoints.enabled() && source != null;
 		boolean completed = false;
+		// Status writer remains active across primary analysis, post-scripts, and post-script
+		// re-analysis (unless primary analysis timed out), finishing only on block exit.
 		try (var status = options.analyze && options.analysisStatusFile != null
 				? new HeadlessAnalysisStatus(options.analysisStatusFile, fileAbsolutePath,
 					HeadlessAnalysisStatus.Inventory.of(program), mgr::getRunStatus, checkpoints::status)

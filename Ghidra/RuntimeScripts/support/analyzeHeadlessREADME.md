@@ -347,8 +347,11 @@ Writes a machine-readable view of the current program's automatic analysis. The 
 must already exist. Use a different destination for each concurrent headless process. Ghidra
 atomically replaces the file at analysis start, approximately once per second during analysis,
 and when analysis returns. The file describes the current or most recently analyzed program when
-processing multiple programs in one invocation. Import, post-scripts, project save and
-`-noanalysis` invocations do not publish analysis status.
+processing multiple programs in one invocation. Import, project save, and `-noanalysis`
+invocations do not publish analysis status. Once primary analysis runs for a program, the status
+writer remains active across post-scripts and post-script re-analysis (if enabled) until the
+terminal state is written and the writer closes (or immediately reports `TIMED_OUT` if primary
+analysis hits `-analysisTimeoutPerFile`).
 
 The JSON includes the schema version, program, process ID, sample time, initial mapped and
 executable address counts, known function count and the native scheduler's status. Analyzer
