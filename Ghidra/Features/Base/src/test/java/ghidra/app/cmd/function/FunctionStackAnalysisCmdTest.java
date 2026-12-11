@@ -18,16 +18,21 @@ package ghidra.app.cmd.function;
 import static org.junit.Assert.*;
 
 import java.math.BigInteger;
+import java.util.*;
 
 import org.junit.Test;
 
 import generic.test.AbstractGenericTest;
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.plugin.core.analysis.ConstantPropagationAnalyzer;
 import ghidra.app.plugin.core.analysis.ConstantPropagationContextEvaluator;
 import ghidra.app.plugin.core.function.StackVariableAnalyzer;
 import ghidra.program.database.ProgramBuilder;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.address.AddressSetView;
+import ghidra.app.util.importer.MessageLog;
+import ghidra.util.exception.CancelledException;
 import ghidra.program.model.lang.Register;
 import ghidra.program.model.lang.RegisterValue;
 import ghidra.program.model.listing.*;
@@ -235,5 +240,58 @@ public class FunctionStackAnalysisCmdTest extends AbstractGenericTest {
 
 	private Address addr(String address) {
 		return builder.addr(address);
+	}
+	@Test
+	public void checkpointedStackPassAllocatesInAddressOrder() throws Exception {
+		var builder = new ProgramBuilder("Stack order", ProgramBuilder._X64);
+		try {
+			var program = builder.getProgram();
+			var manager = AutoAnalysisManager.getAnalysisManager(program);
+			Address first = program.getImageBase().add(0x100);
+			Address last = first.add(0x100);
+			var analyzer = new RecordingStackAnalyzer(List.of(last, first));
+			manager.setCheckpointBoundary(() -> {});
+			analyzer.added(program, new AddressSet(), TaskMonitor.DUMMY, new MessageLog());
+
+			assertFalse(analyzer.parallel);
+			assertEquals(List.of(first, last), analyzer.processed);
+
+			manager.setCheckpointBoundary(null);
+			analyzer.added(program, new AddressSet(), TaskMonitor.DUMMY, new MessageLog());
+			assertTrue(analyzer.parallel);
+		}
+		finally {
+			builder.dispose();
+		}
+	}
+
+	private static class RecordingStackAnalyzer extends StackVariableAnalyzer {
+		private final List<Address> input;
+		private final List<Address> processed = new ArrayList<>();
+		private boolean parallel;
+
+		RecordingStackAnalyzer(List<Address> input) {
+			this.input = input;
+		}
+
+		@Override
+		protected void findDefinedFunctions(Program p, AddressSetView set, Set<Address> locations,
+				TaskMonitor monitor) throws CancelledException {
+			locations.addAll(input);
+		}
+
+		@Override
+		public AddressSetView analyzeLocation(Program program, Address start, AddressSetView set,
+				TaskMonitor monitor) {
+			processed.add(start);
+			return new AddressSet();
+		}
+
+		@Override
+		protected AddressSetView runParallelAddressAnalysis(Program program, Set<Address> locations,
+				AddressSetView restrictedSet, int maxThreads, TaskMonitor monitor) {
+			parallel = true;
+			return new AddressSet();
+		}
 	}
 }
