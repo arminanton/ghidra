@@ -15,6 +15,8 @@
  */
 #include "flow.hh"
 
+#include "hosted_yield.hh"
+
 namespace ghidra {
 
 /// Prepare for tracing flow for a new function.
@@ -571,6 +573,9 @@ void FlowInfo::fallthru(void)
     curaddr = addrlist.back();
     addrlist.pop_back();
     fallthruflag = processInstruction(curaddr,startbasic);
+#ifdef GHIDRA_HOSTED_WASM
+    recordHostedWork(HostedWork::flowInstruction);
+#endif
     if (!fallthruflag) break;
     if (addrlist.empty()) break;
     if (bound <= addrlist.back()) {

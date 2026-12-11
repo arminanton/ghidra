@@ -32,6 +32,7 @@ support/ghidraClean||GHIDRA||||END|
 support/ghidraDebug||GHIDRA||||END|
 support/gradle/gradle-wrapper.jar||Apache License 2.0||||END|
 support/gradle/gradle-wrapper.properties||Apache License 2.0||||END|
+support/hostedStatus||GHIDRA||||END|
 support/jshellRun||GHIDRA||||END|
 support/launch.properties||GHIDRA||||END|
 support/pyghidraRun||GHIDRA||||END|
