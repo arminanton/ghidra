@@ -240,9 +240,9 @@ public final class HostedDecompilerSession {
 		}
 	}
 
-	private record WorkerIdentity(String runtime, String runner, String module) {}
+	record WorkerIdentity(String runtime, String runner, String module) {}
 
-	private record Conditions(FrozenProgramView.Identity program, String function,
+	record Conditions(FrozenProgramView.Identity program, String function,
 			WorkerIdentity worker, String configuration) {}
 
 	private record Manifest(int version, Conditions conditions, String nativeImage,
@@ -658,7 +658,15 @@ public final class HostedDecompilerSession {
 		}
 	}
 
-	private static Conditions conditions(FrozenProgramView view, Function function, Worker worker,
+	static Conditions conditions(FrozenProgramView view, String entry, Worker worker,
+			DecompileOptions options, boolean bridgeResult, TaskMonitor monitor)
+			throws Exception {
+		var engine = new DecompInterface();
+		engine.prepareHosted(view.program(), options, bridgeResult);
+		return conditions(view, function(view, entry), worker, options, engine, monitor);
+	}
+
+	static Conditions conditions(FrozenProgramView view, Function function, Worker worker,
 			DecompileOptions options, DecompInterface engine, TaskMonitor monitor) throws Exception {
 		var digest = HostedQueryJournal.newDigest();
 		var registration = engine.registration();

@@ -36,9 +36,9 @@ public final class DurableHostedFunction {
 	private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
 
 	private record Job(int version, String entry, String packedFile, FrozenProgramView.Identity program) {}
-	private record Completion(String entry, String frozenProgram, String cSha256,
+	record Completion(String entry, String frozenProgram, String cSha256,
 			HostedDecompilerSession.WorkerProgress progress, String documentSha256, String callbacksSha256,
-			String message) {}
+			String message, HostedDecompilerSession.WorkerIdentity worker, String configuration) {}
 
 	private final ProgramDB source;
 	private final TaskMonitor monitor;
@@ -144,31 +144,34 @@ public final class DurableHostedFunction {
 			Path complete = job.resolve("completed.json");
 			Path document = job.resolve("result.packed");
 			Path callbacks = job.resolve("result.callbacks");
-			if (Files.isRegularFile(complete, LinkOption.NOFOLLOW_LINKS)) {
-				Completion done = JSON.fromJson(Files.readString(complete), Completion.class);
-				if (!request.entry().equals(done.entry()) ||
-					!request.program().packedSha256().equals(done.frozenProgram()) ||
-					!done.cSha256().equals(digest(output))) {
-					throw new IOException("Completed session does not match its output");
-				}
-				log.accept("Already complete: " + output);
-				if (!fullResult) {
-					return null;
-				}
-				if (!Objects.equals(done.documentSha256(), digest(document)) ||
-					!Objects.equals(done.callbacksSha256(), digest(callbacks))) {
-					throw new IOException("Completed session does not match its packed response");
-				}
-				var decoded = decode(entry, requested, document, callbacks, done.message());
-				retireCompletedNativeState(job);
-				return decoded;
-			}
 			try (var ownedView = fullResult ? null :
 					FrozenProgramView.open(job.resolve(request.packedFile()), request.program(), monitor)) {
 				var view = fullResult ? sharedView : ownedView;
 				var options = requested == null ? new DecompileOptions() : requested;
 				if (requested == null) {
 					options.grabFromProgram(view.program());
+				}
+				var expectedConditions = HostedDecompilerSession.conditions(view, request.entry(),
+					worker, options, fullResult, monitor);
+				if (Files.isRegularFile(complete, LinkOption.NOFOLLOW_LINKS)) {
+					Completion done = JSON.fromJson(Files.readString(complete), Completion.class);
+					if (done == null || !request.entry().equals(done.entry()) ||
+						!request.program().packedSha256().equals(done.frozenProgram()) ||
+						!done.cSha256().equals(digest(output)) ||
+						!verifyCompletedConditions(expectedConditions, done)) {
+						throw new IOException("Completed session does not match its output");
+					}
+					log.accept("Already complete: " + output);
+					if (!fullResult) {
+						return null;
+					}
+					if (!Objects.equals(done.documentSha256(), digest(document)) ||
+						!Objects.equals(done.callbacksSha256(), digest(callbacks))) {
+						throw new IOException("Completed session does not match its packed response");
+					}
+					var decoded = decode(entry, requested, document, callbacks, done.message());
+					retireCompletedNativeState(job);
+					return decoded;
 				}
 				long started = System.nanoTime();
 				String canonicalEntry = view.program().getAddressFactory().getAddress(request.entry()).toString(true);
@@ -252,7 +255,9 @@ public final class DurableHostedFunction {
 						}
 						publish(job, complete, JSON.toJson(new Completion(request.entry(),
 							request.program().packedSha256(), digest(output), outcome.progress(),
-							documentHash, callbacksHash, message)) + "\n");
+							documentHash, callbacksHash, message,
+							expectedConditions.worker(),
+							expectedConditions.configuration())) + "\n");
 						if (attempt != null) {
 							retireAttempt(attempt, prior);
 						}
@@ -269,6 +274,13 @@ public final class DurableHostedFunction {
 		return null;
 	}
 
+
+	private static boolean verifyCompletedConditions(
+			HostedDecompilerSession.Conditions expected, Completion done) {
+		return done.worker() != null && done.configuration() != null &&
+			expected.worker().equals(done.worker()) &&
+			expected.configuration().equals(done.configuration());
+	}
 
 	private static void createPrivateDirectory(Path directory) throws IOException {
 		if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
