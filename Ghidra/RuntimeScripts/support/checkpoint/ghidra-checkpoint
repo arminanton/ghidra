@@ -124,27 +124,41 @@ def run():
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        install_artifacts = [
+            install / "Ghidra/Framework/Generic/lib/Generic.jar",
+            install / "Ghidra/Features/Base/lib/Base.jar",
+            install / "Ghidra/Features/Decompiler/lib/Decompiler.jar",
+        ]
+        install_artifacts.extend(sorted((install / "Ghidra/Features/Decompiler/os").glob("*/decompile")))
+        build = {str(path.relative_to(install)): digest(path) for path in install_artifacts}
+        for script_name in ("CheckpointDecompile.java", "ReplayAnalysisInputs.java"):
+            build[f"scripts/{script_name}"] = digest(scripts / script_name)
+        profile = {
+            "java_tool_options": os.environ.get("JAVA_TOOL_OPTIONS", "").strip(),
+            "on_error": args.on_error,
+        }
         # All stages use a private input copy. Published project directories are immutable.
-        identity = {"sha256": digest(args.binary), "schema": 1}
+        identity = {
+            "sha256": digest(args.binary),
+            "schema": 2,
+            "build": build,
+            "profile": profile,
+        }
         meta = root / "identity.json"
-        if meta.exists() and json.loads(meta.read_text()) != identity:
-            parser.error("workspace belongs to a different input or checkpoint format")
-        if not meta.exists():
+        if meta.exists():
+            stored = json.loads(meta.read_text())
+            if stored.get("sha256") != identity["sha256"] or stored.get("schema") != identity["schema"]:
+                parser.error("workspace belongs to a different input or checkpoint format")
+            if stored.get("build") != identity["build"]:
+                parser.error("workspace belongs to a different Ghidra installation or build")
+            if stored.get("profile") != identity["profile"]:
+                parser.error("workspace belongs to a different analyzer or error profile")
+        else:
             if set(root.iterdir()) - {root / "run.lock", root / "identity.tmp"}:
                 parser.error("workspace must be empty on its first run")
             pending = root / "identity.tmp"
             pending.write_text(json.dumps(identity))
             pending.replace(meta)
-
-        artifacts = [
-            install / "Ghidra/Framework/Generic/lib/Generic.jar",
-            install / "Ghidra/Features/Base/lib/Base.jar",
-            install / "Ghidra/Features/Decompiler/lib/Decompiler.jar",
-            scripts / "CheckpointDecompile.java",
-        ]
-        artifacts.extend(sorted((install / "Ghidra/Features/Decompiler/os").glob("*/decompile")))
-        artifacts.append(scripts / "ReplayAnalysisInputs.java")
-        build = {str(path): digest(path) for path in artifacts}
 
         def launch(stage, argv, required, restore=None):
             log = root / f"{stage}-{time.time_ns()}.log"

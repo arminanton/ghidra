@@ -26,6 +26,7 @@ public class AnalysisTask extends BackgroundCommand<Program> {
 
 	AnalysisScheduler scheduler;
 	private MessageLog log;
+	private volatile boolean cancelled;
 
 	public AnalysisTask(AnalysisScheduler scheduler, MessageLog log) {
 		super(scheduler.getName(), true, true, false);
@@ -33,8 +34,13 @@ public class AnalysisTask extends BackgroundCommand<Program> {
 		this.log = log;
 	}
 
+	boolean wasCancelled() {
+		return cancelled;
+	}
+
 	@Override
 	public boolean applyTo(Program program, TaskMonitor monitor) {
+		cancelled = false;
 		try {
 			if (!Boolean.getBoolean("ghidra.analysis.trace")) {
 				return scheduler.runAnalyzer(program, monitor, log);
@@ -50,6 +56,7 @@ public class AnalysisTask extends BackgroundCommand<Program> {
 			}
 		}
 		catch (CancelledException e) {
+			cancelled = true;
 			return false;
 		}
 	}

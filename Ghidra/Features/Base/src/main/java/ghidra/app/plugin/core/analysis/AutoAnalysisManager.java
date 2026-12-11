@@ -135,16 +135,22 @@ public class AutoAnalysisManager {
 	private long lastQueueReport;
 	private boolean queueWasRestored;
 	private Runnable checkpointBoundary;
+	private volatile boolean checkpointInvalidated;
 
 	public void setCheckpointBoundary(Runnable callback) {
 		checkpointBoundary = callback;
+	}
+
+	synchronized boolean isCheckpointInvalidated() {
+		return checkpointInvalidated;
 	}
 
 	public boolean writePendingQueue(java.nio.file.Path destination) throws java.io.IOException {
 		program.flushPrivateEventQueue(eventQueueID);
 		List<BackgroundCommand<Program>> pending;
 		synchronized (this) {
-			if (!listeners.isEmpty() || !yieldedTasks.isEmpty() || callbacksThrew != 0) {
+			if (checkpointInvalidated || !listeners.isEmpty() || !yieldedTasks.isEmpty() ||
+				callbacksThrew != 0) {
 				return false;
 			}
 			pending = queue.snapshotInPriorityOrder();
@@ -726,7 +732,10 @@ public class AutoAnalysisManager {
 			boolean traceQueue = Boolean.getBoolean("ghidra.analysis.trace") || checkpointBoundary != null;
 			try {
 				boolean returned = task.applyTo(p, monitor);
-				if (traceQueue) {
+				if (task instanceof AnalysisTask analysisTask && analysisTask.wasCancelled()) {
+					checkpointInvalidated = true;
+				}
+				else if (traceQueue) {
 					if (returned) {
 						callbacksReturnedTrue++;
 					}
@@ -736,6 +745,7 @@ public class AutoAnalysisManager {
 				}
 			}
 			catch (RuntimeException th) {
+				checkpointInvalidated = true;
 				if (traceQueue) {
 					callbacksThrew++;
 				}

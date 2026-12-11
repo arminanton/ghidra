@@ -60,6 +60,11 @@ and set `GHIDRA_CHECKPOINT_RESTORE` to the paired `queue.gz` while processing th
 the new project. Set `-Dghidra.analysis.trace=true` to receive progress in the Ghidra log.
 The queue schema is an internal detail. Bind each recovery attempt to a compatible Ghidra
 build and analyzer configuration.
+The launcher stores `build` artifact SHA-256 digests and launcher `profile` settings
+(`on_error`, caller `JAVA_TOOL_OPTIONS`) in `identity.json` and rejects workspace reuse
+across mismatched installations or profiles before invoking `analyzeHeadless`. Any cancelled
+or throwing analyzer callback marks that `AutoAnalysisManager` ineligible for subsequent
+queue-checkpoint publication so prior verified generations are never superseded.
 
 Run a complete analysis on a representative binary and capture the function inventory.
 Interrupt the same input after an analysis generation is published, restore that generation,
