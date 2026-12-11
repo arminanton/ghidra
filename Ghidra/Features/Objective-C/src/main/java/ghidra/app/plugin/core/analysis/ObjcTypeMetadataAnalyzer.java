@@ -29,6 +29,16 @@ import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
+/**
+ * Discovers and marks up Objective-C type metadata records.
+ *
+ * <p>Checkpoint state tracks only the once-per-session completion marker ({@code 0x01}) while the
+ * program database owns applied markup and {@link AbstractObjcTypeMetadata parser} resources remain
+ * transient and are closed in {@link #analysisEnded(Program)}. Because Objective-C parsing/markup
+ * logs recoverable per-record diagnostics best-effort, logged per-record errors can coexist with
+ * {@code 0x01}, whereas a thrown failure or delivered {@link CancelledException} marks application
+ * failed and withholds checkpoint state ({@code null}).
+ */
 public class ObjcTypeMetadataAnalyzer extends AbstractAnalyzer
 		implements AnalyzerCheckpointState {
 	private static final String NAME = "Objective-C Type Metadata Analyzer";
@@ -100,6 +110,11 @@ public class ObjcTypeMetadataAnalyzer extends AbstractAnalyzer
 		return 1;
 	}
 
+	/**
+	 * Captures the 1-byte completion marker ({@code 0x01} once {@code added} completes under
+	 * best-effort per-record markup semantics, or {@code 0x00} before completion), returning
+	 * {@code null} when analysis threw an exception or was cancelled.
+	 */
 	@Override
 	public byte[] captureCheckpointState(Program program) {
 		// The database owns the markup. The parser graph and reader resources are transient.
