@@ -84,6 +84,15 @@ final class AnalysisQueueSnapshot {
 	record Restored(AddressSet protectedLocations, long returnedTrue, long returnedFalse,
 			int participatingAnalyzers) {}
 
+	/**
+	 * Restores queue framing, pending tasks, and participant analyzer private state.
+	 * <p>
+	 * Participant {@link AnalyzerCheckpointState#restoreCheckpointState(Program, byte[])} hooks
+	 * execute sequentially. If a later participant throws {@link IOException}, earlier participants
+	 * and {@code program} may already be partially mutated; callers must discard the partially
+	 * restored {@link Program} and {@link AutoAnalysisManager} and retry into a fresh destination
+	 * program from the last verified snapshot.
+	 */
 	static Restored restore(Path path, Program program, Map<String, AnalysisScheduler> schedulers)
 			throws IOException {
 		try (var in = new DataInputStream(new BufferedInputStream(
