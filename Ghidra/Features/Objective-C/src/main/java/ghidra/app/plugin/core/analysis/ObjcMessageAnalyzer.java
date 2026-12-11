@@ -15,9 +15,12 @@
  */
 package ghidra.app.plugin.core.analysis;
 
-import java.io.IOException;
+import java.io.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.ArrayUtils;
@@ -48,14 +51,17 @@ import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.symbol.*;
 import ghidra.util.exception.*;
 import ghidra.util.task.TaskMonitor;
+import ghidra.util.task.WrappingTaskMonitor;
 import util.CollectionUtils;
 
 /**
  * Analyzes {@code _objc_msgSend} information 
  */
-public class ObjcMessageAnalyzer extends AbstractAnalyzer {
+public class ObjcMessageAnalyzer extends AbstractAnalyzer implements AnalyzerCheckpointState {
 	private static final String NAME = "Objective-C Message Analyzer";
 	private static final String DESCRIPTION = "Analyzes _objc_msgSend information.";
+	private static final int MESSAGE_BATCH_SIZE = 128;
+	private static final long SLICE_NANOS = TimeUnit.SECONDS.toNanos(30);
 
 	private static final String OPTION_NAME_CALL_OVERRIDE_REFS =
 		"Use CALL_OVERRIDE_UNCONDITIONAL references";
@@ -77,6 +83,9 @@ public class ObjcMessageAnalyzer extends AbstractAnalyzer {
 	private Map<String, Integer> classExternalSymbolOffset = new HashMap<>();
 	private Map<Address, String> stubSelectors = new ConcurrentHashMap<>();
 	private Map<Address, Object> stubLocks = new ConcurrentHashMap<>();
+	private long attemptedFunctions;
+	private long unavailableFunctions;
+	private boolean failedBatch;
 
 	private record DataTypes(DataType ptr, DataType id, DataType sel, DataType classT,
 			DataType messageRef, DataType messageRefPtr, DataType objcSuper,
@@ -110,8 +119,26 @@ public class ObjcMessageAnalyzer extends AbstractAnalyzer {
 	@Override
 	public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
 			throws CancelledException {
-		set = set.intersect(program.getMemory().getLoadedAndInitializedAddressSet());
+		AutoAnalysisManager manager = AutoAnalysisManager.getAnalysisManager(program);
+		if (!manager.hasCheckpointBoundary()) {
+			if (!prepare(program, monitor, log) || !fixMsgSendSignatures(program, monitor, log)) {
+				return false;
+			}
+			return decompileAll(program, loaded(program, set), monitor, log);
+		}
 
+		long yieldAfter = System.nanoTime() + SLICE_NANOS;
+		return analyzeInSlices(program, set, monitor, log, MESSAGE_BATCH_SIZE,
+			() -> System.nanoTime() - yieldAfter >= 0,
+			remaining -> manager.requestAnalyzerContinuation(this, remaining));
+	}
+
+	private AddressSetView loaded(Program program, AddressSetView set) {
+		return set.intersect(program.getMemory().getLoadedAndInitializedAddressSet());
+	}
+
+	private boolean prepare(Program program, TaskMonitor monitor, MessageLog log)
+			throws CancelledException {
 		try {
 			if (typeMetadata == null) {
 				typeMetadata = new Objc2TypeMetadata(program, monitor, log);
@@ -130,11 +157,11 @@ public class ObjcMessageAnalyzer extends AbstractAnalyzer {
 			dataTypes = getDataTypes(program);
 		}
 
-		// Fix __objc_msgSend() function signatures
-		if (!fixMsgSendSignatures(program, monitor, log)) {
-			return false;
-		}
+		return true;
+	}
 
+	private boolean decompileAll(Program program, AddressSetView set, TaskMonitor monitor,
+			MessageLog log) throws CancelledException {
 		// Set up a standalone decompiler for later use
 		DecompileConfigurer configurer = d -> setupDecompiler(program, d);
 		DecompInterface decompiler = new DecompInterface();
@@ -167,6 +194,299 @@ public class ObjcMessageAnalyzer extends AbstractAnalyzer {
 		return true;
 	}
 
+	/**
+	 * Analyzes candidate functions in drained batches (default {@value #MESSAGE_BATCH_SIZE} functions
+	 * with a 30-second {@code SLICE_NANOS} slice-yield heuristic).
+	 * <p>
+	 * Because slice yielding only happens at drained batch boundaries, a single expensive function
+	 * can extend a batch beyond the 30-second yield target. The scheduler publishes only after this
+	 * callback returns, and no worker may remain in flight when transferring the unprocessed suffix.
+	 */
+	boolean analyzeInSlices(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log,
+			int batchSize, BooleanSupplier sliceDue, Predicate<AddressSetView> requestContinuation)
+			throws CancelledException {
+		failedBatch = true;
+		if (!prepare(program, monitor, log) ||
+			(attemptedFunctions == 0 && !fixMsgSendSignatures(program, monitor, log))) {
+			throw new IllegalStateException("Could not prepare Objective-C message analysis; " +
+				"see the program analysis log");
+		}
+
+		AddressSet remaining = new AddressSet(loaded(program, set));
+		List<Function> functions = getFunctionsInTextSection(program, remaining);
+		monitor.initialize(attemptedFunctions + functions.size());
+		monitor.setProgress(attemptedFunctions);
+		if (functions.isEmpty()) {
+			resetBatchProgress();
+			return true;
+		}
+
+		DecompileConfigurer configurer = d -> setupDecompiler(program, d);
+		DecompInterface stubDecompiler = new DecompInterface();
+		configurer.configure(stubDecompiler);
+		DecompilerCallback<DecompileResults> callback = new DecompilerCallback<>(program, configurer) {
+			@Override
+			public DecompileResults process(DecompileResults results, TaskMonitor workerMonitor)
+					throws CancelledException {
+				if (results == null) {
+					throw new IllegalStateException("Missing Objective-C message decompilation result");
+				}
+				if (results.failedToStart()) {
+					throw new IllegalStateException("Could not start Objective-C message decompiler: " +
+						results.getErrorMessage());
+				}
+				if (results.isCancelled()) {
+					throw new CancelledException();
+				}
+				return results;
+			}
+		};
+		if (!stubDecompiler.openProgram(program)) {
+			stubDecompiler.dispose();
+			callback.dispose();
+			throw new IllegalStateException("Could not open Objective-C stub decompiler");
+		}
+
+		// Report attempted functions only after the batch has drained and applicable
+		// Objective-C edits have been applied. Queue-level counters are provisional.
+		TaskMonitor workerMonitor = new WrappingTaskMonitor(monitor) {
+			@Override
+			public void initialize(long maximum) {
+				// Keep the phase denominator.
+			}
+
+			@Override
+			public void setMaximum(long maximum) {
+				// Keep the phase denominator.
+			}
+
+			@Override
+			public void setProgress(long progress) {
+				// The drained batch advances the phase counter.
+			}
+
+			@Override
+			public void incrementProgress(long incrementAmount) {
+				// The drained batch advances the phase counter.
+			}
+		};
+		try {
+			for (int start = 0; start < functions.size(); start += batchSize) {
+				monitor.checkCancelled();
+				int end = Math.min(start + batchSize, functions.size());
+				List<Function> batch = functions.subList(start, end);
+				List<DecompileResults> results =
+					ParallelDecompiler.decompileFunctions(callback, batch, workerMonitor);
+				monitor.checkCancelled();
+				if (results.size() != batch.size() || results.stream().anyMatch(Objects::isNull)) {
+					throw new IllegalStateException("Objective-C message batch did not drain");
+				}
+				// Apply results in a stable order. External method slots and symbol
+				// allocation must be independent of decompiler worker completion order.
+				results.sort(Comparator.comparing(r -> r.getFunction().getEntryPoint()));
+				long unavailable = 0;
+				for (DecompileResults result : results) {
+					if (result.getHighFunction() == null) {
+						log.appendMsg(NAME,
+							"Could not decompile " + result.getFunction().getEntryPoint() + " (" +
+								result.getFunction().getName() + "): " + result.getErrorMessage());
+						unavailable++;
+						continue;
+					}
+					monitor.setMessage("Applying Objective-C message results at " +
+						result.getFunction().getEntryPoint());
+					fixMsgSendCalls(program, result.getHighFunction(), stubDecompiler, log, monitor);
+				}
+				monitor.checkCancelled();
+				attemptedFunctions += batch.size();
+				unavailableFunctions += unavailable;
+				monitor.setProgress(attemptedFunctions);
+				monitor.setMessage("Processed %,d functions; %,d could not be decompiled"
+						.formatted(attemptedFunctions - unavailableFunctions, unavailableFunctions));
+
+				if (end < functions.size() && sliceDue.getAsBoolean()) {
+					remaining.deleteFromMin(batch.getLast().getEntryPoint());
+					if (requestContinuation.test(remaining)) {
+						failedBatch = false;
+						return true;
+					}
+				}
+			}
+			resetBatchProgress();
+			return true;
+		}
+		catch (CancelledException e) {
+			throw e;
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new CancelledException("Objective-C message batch interrupted");
+		}
+		catch (Exception e) {
+			if (e.getCause() instanceof CancelledException cancelled) {
+				throw cancelled;
+			}
+			throw new IllegalStateException("Objective-C message batch failed", e);
+		}
+		finally {
+			callback.dispose();
+			stubDecompiler.dispose();
+		}
+	}
+
+	private void resetBatchProgress() {
+		attemptedFunctions = 0;
+		unavailableFunctions = 0;
+		failedBatch = false;
+	}
+
+	@Override
+	public int getCheckpointStateVersion() {
+		return 1;
+	}
+
+	@Override
+	public boolean canRestoreWithoutCheckpointState() {
+		return true;
+	}
+
+	@Override
+	public void restoreWithoutCheckpointState(Program program) {
+		// Recreate transient caches and derive external slots from occupied functions.
+		resetBatchProgress();
+		classExternalSymbolOffset.clear();
+		stubSelectors.clear();
+		stubLocks.clear();
+	}
+
+	private static int modifiedUtfLength(String value) {
+		int utfLen = 0;
+		for (int i = 0; i < value.length(); i++) {
+			int ch = value.charAt(i);
+			if (ch >= 0x0001 && ch <= 0x007F) {
+				utfLen++;
+			}
+			else if (ch > 0x07FF) {
+				utfLen += 3;
+			}
+			else {
+				utfLen += 2;
+			}
+		}
+		return utfLen;
+	}
+
+	/**
+	 * Captures progress counters and bounded selector/external-slot caches within {@link #MAX_STATE_BYTES}.
+	 * Excess cache entries or keys/values exceeding {@code DataOutputStream.writeUTF}'s 65,535-byte
+	 * limit are omitted and reconstructed on demand from occupied functions during recovery.
+	 */
+	@Override
+	public byte[] captureCheckpointState(Program program) throws IOException {
+		if (failedBatch) {
+			return null;
+		}
+		int usedBytes = (2 * Long.BYTES) + (2 * Integer.BYTES);
+		List<Map.Entry<String, Integer>> fittedOffsets = new ArrayList<>();
+		for (var entry : new TreeMap<>(classExternalSymbolOffset).entrySet()) {
+			int keyUtf = modifiedUtfLength(entry.getKey());
+			if (keyUtf > 65535) {
+				continue;
+			}
+			int entryBytes = 2 + keyUtf + Integer.BYTES;
+			if (usedBytes + entryBytes > MAX_STATE_BYTES) {
+				break;
+			}
+			fittedOffsets.add(entry);
+			usedBytes += entryBytes;
+		}
+		List<Map.Entry<String, String>> fittedSelectors = new ArrayList<>();
+		for (var entry : new TreeMap<>(stubSelectors).entrySet()) {
+			String addrStr = entry.getKey().toString(true);
+			String selector = entry.getValue();
+			int addrUtf = modifiedUtfLength(addrStr);
+			int selUtf = modifiedUtfLength(selector);
+			if (addrUtf > 65535 || selUtf > 65535) {
+				continue;
+			}
+			int entryBytes = 2 + addrUtf + 2 + selUtf;
+			if (usedBytes + entryBytes > MAX_STATE_BYTES) {
+				break;
+			}
+			fittedSelectors.add(Map.entry(addrStr, selector));
+			usedBytes += entryBytes;
+		}
+		ByteArrayOutputStream bytes = new ByteArrayOutputStream(usedBytes);
+		try (DataOutputStream out = new DataOutputStream(bytes)) {
+			out.writeLong(attemptedFunctions);
+			out.writeLong(unavailableFunctions);
+			out.writeInt(fittedOffsets.size());
+			for (var entry : fittedOffsets) {
+				out.writeUTF(entry.getKey());
+				out.writeInt(entry.getValue());
+			}
+			out.writeInt(fittedSelectors.size());
+			for (var entry : fittedSelectors) {
+				out.writeUTF(entry.getKey());
+				out.writeUTF(entry.getValue());
+			}
+		}
+		return bytes.toByteArray();
+	}
+
+	@Override
+	public void restoreCheckpointState(Program program, byte[] state) throws IOException {
+		if (state.length > MAX_STATE_BYTES) {
+			throw new IOException("Objective-C message checkpoint state is too large");
+		}
+		try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(state))) {
+			long attempted = in.readLong();
+			long unavailable = in.readLong();
+			if (attempted < 0 || unavailable < 0 || unavailable > attempted) {
+				throw new IOException("Invalid Objective-C message progress");
+			}
+
+			Map<String, Integer> offsets = new HashMap<>();
+			int offsetCount = readCount(in);
+			for (int i = 0; i < offsetCount; i++) {
+				String name = in.readUTF();
+				int offset = in.readInt();
+				if (offset < 1 || offset > MachoProgramBuilder.UNDEFINED_SYMBOL_SPACING ||
+					offsets.put(name, offset) != null) {
+					throw new IOException("Invalid Objective-C external method slot");
+				}
+			}
+
+			Map<Address, String> selectors = new HashMap<>();
+			int selectorCount = readCount(in);
+			for (int i = 0; i < selectorCount; i++) {
+				Address address = program.getAddressFactory().getAddress(in.readUTF());
+				String selector = in.readUTF();
+				if (address == null || selectors.put(address, selector) != null) {
+					throw new IOException("Invalid Objective-C stub selector");
+				}
+			}
+			if (in.read() != -1) {
+				throw new IOException("Unexpected Objective-C message checkpoint data");
+			}
+			attemptedFunctions = attempted;
+			unavailableFunctions = unavailable;
+			classExternalSymbolOffset.clear();
+			classExternalSymbolOffset.putAll(offsets);
+			stubSelectors.clear();
+			stubSelectors.putAll(selectors);
+			failedBatch = false;
+		}
+	}
+
+	private int readCount(DataInputStream in) throws IOException {
+		int count = in.readInt();
+		if (count < 0 || count > in.available() / Integer.BYTES) {
+			throw new IOException("Invalid Objective-C message checkpoint entry count");
+		}
+		return count;
+	}
+
 	@Override
 	public void registerOptions(Options options, Program program) {
 		options.registerOption(OPTION_NAME_CALL_OVERRIDE_REFS, OptionType.BOOLEAN_TYPE,
@@ -188,6 +508,7 @@ public class ObjcMessageAnalyzer extends AbstractAnalyzer {
 			typeMetadata.close();
 			typeMetadata = null;
 		}
+		resetBatchProgress();
 		stubSelectors.clear();
 		stubLocks.clear();
 	}
@@ -456,11 +777,17 @@ public class ObjcMessageAnalyzer extends AbstractAnalyzer {
 			int max = program.getExecutableFormat().equals(MachoLoader.MACH_O_NAME)
 					? MachoProgramBuilder.UNDEFINED_SYMBOL_SPACING
 					: program.getDefaultPointerSize();
+			Address classAddress = objcClassSymbols.getFirst().getAddress();
+			// Older checkpoints do not carry this cache. Existing functions in the
+			// packed program still reserve their external method slots.
+			while (offset < max && funcMgr.getFunctionAt(classAddress.add(offset)) != null) {
+				offset++;
+			}
 			if (offset >= max) {
 				log.appendMsg("No more space reserved in EXTERNAL block to create method: " + msg);
 				return;
 			}
-			Address funcAddr = objcClassSymbols.getFirst().getAddress().add(offset);
+			Address funcAddr = classAddress.add(offset);
 			Function func = funcMgr.createFunction(currentMethodName, funcAddr,
 				new AddressSet(funcAddr), SourceType.ANALYSIS);
 			Symbol externalSymbol = symbolTable.getExternalSymbol(objcClassName);
