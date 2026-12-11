@@ -194,8 +194,14 @@ public class ObjcMessageAnalyzer extends AbstractAnalyzer implements AnalyzerChe
 		return true;
 	}
 
-	// The scheduler publishes only after this callback returns. No worker may be in
-	// flight when we transfer the unprocessed suffix back to the scheduler.
+	/**
+	 * Analyzes candidate functions in drained batches (default {@value #MESSAGE_BATCH_SIZE} functions
+	 * with a 30-second {@code SLICE_NANOS} slice-yield heuristic).
+	 * <p>
+	 * Because slice yielding only happens at drained batch boundaries, a single expensive function
+	 * can extend a batch beyond the 30-second yield target. The scheduler publishes only after this
+	 * callback returns, and no worker may remain in flight when transferring the unprocessed suffix.
+	 */
 	boolean analyzeInSlices(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log,
 			int batchSize, BooleanSupplier sliceDue, Predicate<AddressSetView> requestContinuation)
 			throws CancelledException {
@@ -353,27 +359,79 @@ public class ObjcMessageAnalyzer extends AbstractAnalyzer implements AnalyzerChe
 		stubLocks.clear();
 	}
 
+	private static int modifiedUtfLength(String value) {
+		int utfLen = 0;
+		for (int i = 0; i < value.length(); i++) {
+			int ch = value.charAt(i);
+			if (ch >= 0x0001 && ch <= 0x007F) {
+				utfLen++;
+			}
+			else if (ch > 0x07FF) {
+				utfLen += 3;
+			}
+			else {
+				utfLen += 2;
+			}
+		}
+		return utfLen;
+	}
+
+	/**
+	 * Captures progress counters and bounded selector/external-slot caches within {@link #MAX_STATE_BYTES}.
+	 * Excess cache entries or keys/values exceeding {@code DataOutputStream.writeUTF}'s 65,535-byte
+	 * limit are omitted and reconstructed on demand from occupied functions during recovery.
+	 */
 	@Override
 	public byte[] captureCheckpointState(Program program) throws IOException {
 		if (failedBatch) {
 			return null;
 		}
-		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+		int usedBytes = (2 * Long.BYTES) + (2 * Integer.BYTES);
+		List<Map.Entry<String, Integer>> fittedOffsets = new ArrayList<>();
+		for (var entry : new TreeMap<>(classExternalSymbolOffset).entrySet()) {
+			int keyUtf = modifiedUtfLength(entry.getKey());
+			if (keyUtf > 65535) {
+				continue;
+			}
+			int entryBytes = 2 + keyUtf + Integer.BYTES;
+			if (usedBytes + entryBytes > MAX_STATE_BYTES) {
+				break;
+			}
+			fittedOffsets.add(entry);
+			usedBytes += entryBytes;
+		}
+		List<Map.Entry<String, String>> fittedSelectors = new ArrayList<>();
+		for (var entry : new TreeMap<>(stubSelectors).entrySet()) {
+			String addrStr = entry.getKey().toString(true);
+			String selector = entry.getValue();
+			int addrUtf = modifiedUtfLength(addrStr);
+			int selUtf = modifiedUtfLength(selector);
+			if (addrUtf > 65535 || selUtf > 65535) {
+				continue;
+			}
+			int entryBytes = 2 + addrUtf + 2 + selUtf;
+			if (usedBytes + entryBytes > MAX_STATE_BYTES) {
+				break;
+			}
+			fittedSelectors.add(Map.entry(addrStr, selector));
+			usedBytes += entryBytes;
+		}
+		ByteArrayOutputStream bytes = new ByteArrayOutputStream(usedBytes);
 		try (DataOutputStream out = new DataOutputStream(bytes)) {
 			out.writeLong(attemptedFunctions);
 			out.writeLong(unavailableFunctions);
-			out.writeInt(classExternalSymbolOffset.size());
-			for (var entry : new TreeMap<>(classExternalSymbolOffset).entrySet()) {
+			out.writeInt(fittedOffsets.size());
+			for (var entry : fittedOffsets) {
 				out.writeUTF(entry.getKey());
 				out.writeInt(entry.getValue());
 			}
-			out.writeInt(stubSelectors.size());
-			for (var entry : new TreeMap<>(stubSelectors).entrySet()) {
-				out.writeUTF(entry.getKey().toString(true));
+			out.writeInt(fittedSelectors.size());
+			for (var entry : fittedSelectors) {
+				out.writeUTF(entry.getKey());
 				out.writeUTF(entry.getValue());
 			}
 		}
-		return bytes.size() <= MAX_STATE_BYTES ? bytes.toByteArray() : null;
+		return bytes.toByteArray();
 	}
 
 	@Override
