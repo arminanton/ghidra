@@ -26,6 +26,15 @@ import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
+/**
+ * Discovers Swift type metadata records and persists the analyzer&apos;s once-per-program execution
+ * sentinel across checkpoints.
+ *
+ * <p>Because {@link SwiftTypeMetadata} parses and marks up sections on a best-effort basis,
+ * individually logged per-record errors can coexist with a completed {@code 0x01} checkpoint
+ * sentinel. Any thrown {@link IOException} or {@link CancelledException} marks the attempt as failed,
+ * withholds the checkpoint payload ({@code null}), and discards the temporary parser object.
+ */
 public class SwiftTypeMetadataAnalyzer extends AbstractAnalyzer
 		implements AnalyzerCheckpointState {
 
@@ -81,16 +90,28 @@ public class SwiftTypeMetadataAnalyzer extends AbstractAnalyzer
 		return 1;
 	}
 
+	/**
+	 * Captures the 1-byte once-per-session completion marker ({@code 0x01} after completed
+	 * best-effort markup, or {@code 0x00} before completion), returning {@code null} when an analysis
+	 * attempt threw or was cancelled.
+	 */
 	@Override
 	public byte[] captureCheckpointState(Program program) {
 		// The database owns the markup. Only the once-per-session state needs to be restored.
 		return applicationFailed ? null : new byte[] { (byte) (metadataApplied ? 1 : 0) };
 	}
 
+	/**
+	 * Restores the 1-byte checkpoint sentinel before the analyzer runs in a reopened program,
+	 * rejecting malformed payloads or attempts to restore after analysis/restore already ran.
+	 */
 	@Override
 	public void restoreCheckpointState(Program program, byte[] state) throws IOException {
 		if (state.length != 1 || (state[0] != 0 && state[0] != 1)) {
 			throw new IOException("Invalid Swift metadata checkpoint");
+		}
+		if (metadataApplied || markupAttempted) {
+			throw new IOException("Cannot restore over active Swift metadata state");
 		}
 		metadataApplied = state[0] == 1;
 		markupAttempted = metadataApplied;
