@@ -16,8 +16,10 @@
 package ghidra.app.plugin.core.analysis;
 
 import java.awt.BorderLayout;
+import java.awt.FlowLayout;
 import java.awt.event.HierarchyEvent;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Function;
 
 import javax.swing.*;
 import javax.swing.table.AbstractTableModel;
@@ -35,19 +37,32 @@ import ghidra.util.Swing;
 final class AnalysisStatusProvider extends ComponentProviderAdapter {
 	static final String TITLE = "Analysis Status";
 	static final HelpLocation HELP = new HelpLocation("AutoAnalysisPlugin", "Analysis_Status");
+	static final int MAX_CONSECUTIVE_FAILURES = 3;
+	static final int BASE_REFRESH_DELAY_MS = 1000;
+	private static final int[] DEFAULT_RETRY_DELAYS_MS = { 2000, 4000, 8000 };
 
+	private final Function<AutoAnalysisManager, AnalysisRunStatus> statusSampler;
 	private final JTextArea report = new JTextArea(12, 60);
 	private final WorkTableModel workloads = new WorkTableModel();
 	private final JPanel panel = new JPanel(new BorderLayout());
-	private final Timer refreshTimer = new Timer(1000, e -> refresh());
+	private final JButton retryButton = new JButton("Retry");
+	private final Timer refreshTimer = new Timer(BASE_REFRESH_DELAY_MS, e -> refresh());
 
+	private int[] retryDelaysMs = DEFAULT_RETRY_DELAYS_MS;
+	private int consecutiveFailures;
 	private Program program;
 	private AutoAnalysisManager manager;
 	private SwingWorker<AnalysisRunStatus, Void> refreshWorker;
 	private boolean disposed;
 
 	AnalysisStatusProvider(PluginTool tool, String owner) {
+		this(tool, owner, AutoAnalysisManager::getRunStatus);
+	}
+
+	AnalysisStatusProvider(PluginTool tool, String owner,
+			Function<AutoAnalysisManager, AnalysisRunStatus> statusSampler) {
 		super(tool, TITLE, owner);
+		this.statusSampler = statusSampler;
 		report.setEditable(false);
 		report.setLineWrap(true);
 		report.setWrapStyleWord(true);
@@ -61,7 +76,13 @@ final class AnalysisStatusProvider extends ComponentProviderAdapter {
 		JTabbedPane tabs = new JTabbedPane();
 		tabs.addTab("Overview", new JScrollPane(report));
 		tabs.addTab("Analyzers", new JScrollPane(table));
+		retryButton.addActionListener(e -> retryRefresh());
+		retryButton.setVisible(false);
+		retryButton.setEnabled(false);
+		JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 2));
+		actions.add(retryButton);
 		panel.add(tabs, BorderLayout.CENTER);
+		panel.add(actions, BorderLayout.SOUTH);
 		panel.addHierarchyListener(e -> {
 			if ((e.getChangeFlags() & HierarchyEvent.SHOWING_CHANGED) != 0) {
 				updateRefreshTimer();
@@ -94,7 +115,36 @@ final class AnalysisStatusProvider extends ComponentProviderAdapter {
 		refreshTimer.stop();
 		program = null;
 		manager = null;
+		retryButton.setEnabled(false);
 		tool.removeComponentProvider(this);
+	}
+
+	void retryRefresh() {
+		if (disposed || manager == null) {
+			return;
+		}
+		consecutiveFailures = 0;
+		retryButton.setVisible(false);
+		refreshTimer.setInitialDelay(BASE_REFRESH_DELAY_MS);
+		refreshTimer.setDelay(BASE_REFRESH_DELAY_MS);
+		refreshTimer.restart();
+		refresh();
+	}
+
+	void setRetryDelaysForTest(int... delaysMs) {
+		this.retryDelaysMs = delaysMs;
+	}
+
+	String getReportText() {
+		return report.getText();
+	}
+
+	JButton getRetryButton() {
+		return retryButton;
+	}
+
+	boolean isRefreshTimerRunning() {
+		return refreshTimer.isRunning();
 	}
 
 	private void updateProgram(Program activeProgram) {
@@ -102,6 +152,11 @@ final class AnalysisStatusProvider extends ComponentProviderAdapter {
 			return;
 		}
 		program = activeProgram;
+		consecutiveFailures = 0;
+		retryButton.setVisible(false);
+		retryButton.setEnabled(activeProgram != null && !disposed);
+		refreshTimer.setInitialDelay(BASE_REFRESH_DELAY_MS);
+		refreshTimer.setDelay(BASE_REFRESH_DELAY_MS);
 		workloads.setRows(List.of());
 		manager = activeProgram == null ? null : AutoAnalysisManager.getAnalysisManager(program);
 		setSubTitle(program == null ? "" : program.getName());
@@ -119,6 +174,27 @@ final class AnalysisStatusProvider extends ComponentProviderAdapter {
 		refreshTimer.start();
 	}
 
+	private void handleSampleFailure() {
+		consecutiveFailures++;
+		if (consecutiveFailures <= MAX_CONSECUTIVE_FAILURES) {
+			int delayIndex = Math.min(consecutiveFailures - 1, retryDelaysMs.length - 1);
+			int retryDelay = retryDelaysMs[delayIndex];
+			report.setText("Temporarily unable to read analysis status (" + consecutiveFailures +
+				"/" + MAX_CONSECUTIVE_FAILURES + "); retrying...");
+			retryButton.setEnabled(!disposed && manager != null);
+			retryButton.setVisible(true);
+			refreshTimer.setInitialDelay(retryDelay);
+			refreshTimer.setDelay(retryDelay);
+			refreshTimer.restart();
+		}
+		else {
+			refreshTimer.stop();
+			report.setText("Analysis status is unavailable. Click Retry to resume.");
+			retryButton.setEnabled(!disposed && manager != null);
+			retryButton.setVisible(true);
+		}
+	}
+
 	private void refresh() {
 		if (disposed || manager == null || refreshWorker != null || !panel.isShowing()) {
 			return;
@@ -127,7 +203,7 @@ final class AnalysisStatusProvider extends ComponentProviderAdapter {
 		refreshWorker = new SwingWorker<>() {
 			@Override
 			protected AnalysisRunStatus doInBackground() {
-				return requestedManager.getRunStatus();
+				return statusSampler.apply(requestedManager);
 			}
 
 			@Override
@@ -142,6 +218,10 @@ final class AnalysisStatusProvider extends ComponentProviderAdapter {
 				}
 				try {
 					AnalysisRunStatus status = get();
+					consecutiveFailures = 0;
+					retryButton.setVisible(false);
+					refreshTimer.setInitialDelay(BASE_REFRESH_DELAY_MS);
+					refreshTimer.setDelay(BASE_REFRESH_DELAY_MS);
 					workloads.setRows(status.workloads());
 					String text = status.toSummaryString();
 					if (!text.equals(report.getText())) {
@@ -152,9 +232,9 @@ final class AnalysisStatusProvider extends ComponentProviderAdapter {
 					}
 				}
 				catch (ExecutionException e) {
-					Msg.error(this, "Unable to read analysis status", e.getCause());
-					report.setText("Analysis status is unavailable.");
-					refreshTimer.stop();
+					Throwable cause = e.getCause() == null ? e : e.getCause();
+					Msg.error(this, "Unable to read analysis status", cause);
+					handleSampleFailure();
 				}
 				catch (InterruptedException e) {
 					Thread.currentThread().interrupt();
